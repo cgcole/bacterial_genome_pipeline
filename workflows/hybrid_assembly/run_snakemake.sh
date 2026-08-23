@@ -1,7 +1,7 @@
 #!/bin/bash
 #$ -S /bin/bash
 #$ -pe def_slot 3
-#$ -l s_vmem=4G
+#$ -l s_vmem=6G
 #$ -l h_rt=120:00:00
 #$ -N snakemake_master
 #$ -cwd
