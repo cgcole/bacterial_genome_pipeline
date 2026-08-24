@@ -20,7 +20,7 @@ filtlong:
 
 autocycler:
   threads: 12
-  mem_gb: 10
+  mem_gb: 12
   runtime: 172800
 
 polypolish:
