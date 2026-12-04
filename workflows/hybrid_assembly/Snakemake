@@ -1,22 +1,34 @@
-configfile: "workflows/hybrid_assembly/config.yaml"
 
+configfile: "workflows/hybrid_assembly/config.yaml"
+ 
 import pandas as pd
 import glob
 import os
-
+ 
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["OMP_NUM_THREADS"] = "1"
-
+ 
 # ── Load samples ─────────────────────────────────────────────────────────────
 samples = pd.concat([
     pd.read_csv(sample_file, usecols=["sample", "library_ID", "short_R1_filename", "short_R2_filename", "long_filename"])
     for sample_file in glob.glob("samples/hybrid_assembly/*.csv")
 ])
-
+ 
 # ── Config variables ──────────────────────────────────────────────────────────
 READS_DIR = config["reads_dir"]
 RESULTS_DIR = config["results_dir"]
-
+ 
+# Picks the assembly to check and polish, based on the Autocycler checkpoint's status file.
+# Snakemake only calls this after that checkpoint has run, so it can be defined up here.
+def get_assembly(wildcards):
+    status_file = checkpoints.autocycler_hybrid_assembly.get(**wildcards).output.status
+    with open(status_file) as fh:
+        status = fh.read().strip()
+    sample_dir = os.path.join(RESULTS_DIR, f"{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}")
+    if status == "low_depth":
+        return os.path.join(sample_dir, "assembly/Unicycler/assembly.fasta")
+    return os.path.join(sample_dir, "assembly/Autocycler/autocycler_out/consensus_assembly.fasta")
+ 
 # ── Target rule ───────────────────────────────────────────────────────────────
 rule all:
     input:
@@ -30,13 +42,17 @@ rule all:
                library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Filtlong/{sample}_long_clean.fastq.gz"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"]),
-        expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/autocycler_out/consensus_assembly.fasta"), zip,
+        expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_status.txt"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Polypolish/{sample}_polypolish.fasta"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"]),
+        expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Pypolca/{sample}_pypolca.fasta"), zip,
+               library_ID=samples["library_ID"], sample=samples["sample"]),
+        expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/final/{sample}_final.fasta"), zip,
+               library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/autocycler_assembly_metrics.tsv"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"])
-
+ 
 # ── QC ────────────────────────────────────────────────────────────────────────
 rule fastp_qc_short_reads:
     threads: config["fastp"]["threads"]
@@ -66,7 +82,7 @@ rule fastp_qc_short_reads:
             --thread {threads} \
               2> {log}
         """
-
+ 
 rule filtlong_qc_long_reads:
     conda: "../../envs/environment.yaml"
     threads: config["filtlong"]["threads"]
@@ -82,9 +98,13 @@ rule filtlong_qc_long_reads:
         """
         (filtlong --min_length 1000 --keep_percent 95 {input.long_reads} | pigz -p {threads} > {output.long_clean}) 2> {log}
         """
-
+ 
 # ── Assembly ──────────────────────────────────────────────────────────────────
-rule autocycler_hybrid_assembly:
+# Autocycler is a checkpoint. Its only declared output is a status file:
+#   "autocycler" -> Autocycler finished, consensus_assembly.fasta was written
+#   "low_depth"  -> long reads were too shallow to subsample; Unicycler is used instead
+# Problems are recorded in logs/{sample}_assembly_flag.log as: date<TAB>reason<TAB>detail
+checkpoint autocycler_hybrid_assembly:
     conda: "../../envs/environment.yaml"
     threads: config["autocycler"]["threads"]
     resources:
@@ -93,35 +113,50 @@ rule autocycler_hybrid_assembly:
     input:
         long_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Filtlong/{sample}_long_clean.fastq.gz")
     output:
-        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/autocycler_out/consensus_assembly.fasta")
+        status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_status.txt")
+    params:
+        flag_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_flag.log")
     log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_Autocycler.log")
     shell:
         """
         set -e
-
+ 
         export PLASSEMBLER_DB={config[plassembler_db]}
         reads={input.long_clean}
         threads={threads}
         jobs=1
         read_type="ont_r10"
         max_time="30h"
-
+ 
         if (( threads > 128 )); then threads=128; fi
-
+ 
         case $read_type in
             ont_r9|ont_r10|pacbio_clr|pacbio_hifi) ;;
             *) echo "Error: read_type must be ont_r9, ont_r10, pacbio_clr or pacbio_hifi" 1>&2; exit 1 ;;
         esac
-
+ 
+        # Start a fresh log so the depth check below only sees this run
+        echo "Autocycler run started $(date)" > {log}
+ 
         genome_size=$(autocycler helper genome_size --reads "$reads" --threads "$threads")
-
-        # Step 1: subsample
+ 
+        # Step 1: subsample (fails if the long reads are below 25x depth)
         mkdir -p {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler
-        autocycler subsample \
+        if ! autocycler subsample \
             --reads "$reads" \
             --out_dir {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/subsampled_reads \
-            --genome_size "$genome_size" 2>> {log}
-
+            --genome_size "$genome_size" 2>> {log}; then
+ 
+            if grep -q "too shallow" {log}; then
+                depth=$(grep -m1 "Total read depth" {log} | grep -oE '[0-9]+([.][0-9]+)?' | head -n1 || true)
+                echo -e "$(date +%Y-%m-%d)\tlow_depth\tlong-read depth ${{depth}}x is below Autocycler's 25x minimum (genome size $genome_size bp); assembling with Unicycler instead" >> {params.flag_log}
+                echo "low_depth" > {output.status}
+                exit 0
+            fi
+            echo -e "$(date +%Y-%m-%d)\tsubsample_failed\tautocycler subsample failed, see {log}" >> {params.flag_log}
+            exit 1
+        fi
+ 
         # Step 2: assemble each subsampled file
         mkdir -p {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/input_assemblies
         for assembler in raven myloasm miniasm flye metamdbg necat nextdenovo plassembler canu ilesta; do
@@ -134,42 +169,113 @@ rule autocycler_hybrid_assembly:
                     --min_depth_rel 0.1
             done
         done
-
+ 
         # Give circular contigs from Plassembler extra clustering weight
         shopt -s nullglob
         for f in {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/input_assemblies/plassembler*.fasta; do
             perl -i -pe 's/circular=True/circular=True Autocycler_cluster_weight=3/' "$f"
         done
-
+ 
         # Give contigs from Canu and Flye extra consensus weight
         for f in {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/input_assemblies/canu*.fasta \
                   {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/input_assemblies/flye*.fasta; do
             perl -i -pe 's/^(>.*)$/$1 Autocycler_consensus_weight=2/' "$f"
         done
         shopt -u nullglob
-
+ 
         # Step 3: compress
         autocycler compress \
             -i {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/input_assemblies \
             -a {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/autocycler_out 2>> {log}
-
+ 
         # Step 4: cluster
         autocycler cluster \
             -a {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/autocycler_out 2>> {log}
-
+ 
         # Steps 5 and 6: trim and resolve
         for c in {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/autocycler_out/clustering/qc_pass/cluster_*; do
             autocycler trim -c "$c" 2>> {log}
             autocycler resolve -c "$c" 2>> {log}
         done
-
+ 
         # Step 7: combine
         autocycler combine \
             -a {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/autocycler_out \
             -i {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/autocycler_out/clustering/qc_pass/cluster_*/5_final.gfa 2>> {log} \
             -r "$reads"
+ 
+        echo "autocycler" > {output.status}
         """
-
+ 
+# Fallback for samples whose long reads are too shallow for Autocycler.
+# Unicycler builds the graph from the short reads and uses the long reads to bridge it.
+rule unicycler_hybrid_assembly:
+    conda: "../../envs/environment.yaml"
+    threads: config["unicycler"]["threads"]
+    resources:
+        mem_gb=config["unicycler"]["mem_gb"],
+        runtime=config["unicycler"]["runtime"]
+    input:
+        r1_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R1_clean.fastq.gz"),
+        r2_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R2_clean.fastq.gz"),
+        long_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Filtlong/{sample}_long_clean.fastq.gz")
+    output:
+        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Unicycler/assembly.fasta")
+    log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_Unicycler.log")
+    shell:
+        """
+        unicycler \
+            -1 {input.r1_clean} \
+            -2 {input.r2_clean} \
+            -l {input.long_clean} \
+            -o $(dirname {output.assembly}) \
+            --threads {threads} \
+            --mode normal \
+            >> {log} 2>&1
+        """
+ 
+# ── Assembly check ────────────────────────────────────────────────────────────
+# Unicycler assemblies pass straight through (their contig counts are logged).
+# Autocycler assemblies pass only if consensus_assembly.yaml says fully resolved;
+# otherwise the sample is flagged and this job fails, so it is not polished.
+# Run Snakemake with --keep-going so other samples continue.
+rule check_autocycler_resolved:
+    input:
+        assembly=get_assembly,
+        status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_status.txt")
+    output:
+        checked=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_checked.fasta")
+    params:
+        flag_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_flag.log")
+    log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_check.log")
+    shell:
+        """
+        status=$(cat {input.status})
+ 
+        if [[ "$status" == "low_depth" ]]; then
+            contigs=$(grep -c '^>' {input.assembly} || true)
+            circular=$(grep -c 'circular=true' {input.assembly} || true)
+            cp {input.assembly} {output.checked}
+            echo -e "$(date +%Y-%m-%d)\tunicycler_result\t$contigs contigs, $circular circular" >> {params.flag_log}
+            echo "{wildcards.sample}: Unicycler assembly passed through ($contigs contigs, $circular circular)" > {log}
+            exit 0
+        fi
+ 
+        yaml=$(dirname {input.assembly})/consensus_assembly.yaml
+        resolved=$(grep -E '^consensus_assembly_fully_resolved:' "$yaml" | tr -d ' ' | cut -d: -f2)
+        unitigs=$(grep -E '^consensus_assembly_unitigs:' "$yaml" | tr -d ' ' | cut -d: -f2)
+        bases=$(grep -E '^consensus_assembly_bases:' "$yaml" | tr -d ' ' | cut -d: -f2)
+ 
+        if [[ "$resolved" == "true" ]]; then
+            cp {input.assembly} {output.checked}
+            echo "{wildcards.sample}: Autocycler assembly fully resolved" > {log}
+        else
+            echo -e "$(date +%Y-%m-%d)\tnot_fully_resolved\tAutocycler consensus has $unitigs unitigs, $bases bp; needs manual curation" >> {params.flag_log}
+            echo "{wildcards.sample}: Autocycler assembly NOT fully resolved ($unitigs unitigs), needs manual curation" > {log}
+            exit 1
+        fi
+        """
+ 
 # ── Polishing ─────────────────────────────────────────────────────────────────
 rule polypolish_short_read_polishing:
     conda: "../../envs/environment.yaml"
@@ -178,7 +284,7 @@ rule polypolish_short_read_polishing:
         mem_gb=config["polypolish"]["mem_gb"],
         runtime=config["polypolish"]["runtime"]
     input:
-        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/autocycler_out/consensus_assembly.fasta"),
+        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_checked.fasta"),
         r1_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R1_clean.fastq.gz"),
         r2_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R2_clean.fastq.gz")
     output:
@@ -201,8 +307,60 @@ rule polypolish_short_read_polishing:
             {output.r1_alignment_filtered} \
             {output.r2_alignment_filtered} > {output.polished_consensus_assembly} 2>> {log}
         """
-
+ 
+rule pypolca_short_read_polishing:
+    conda: "../../envs/environment.yaml"
+    threads: config["pypolca"]["threads"]
+    resources:
+        mem_gb=config["pypolca"]["mem_gb"],
+        runtime=config["pypolca"]["runtime"]
+    input:
+        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Polypolish/{sample}_polypolish.fasta"),
+        r1_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R1_clean.fastq.gz"),
+        r2_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R2_clean.fastq.gz")
+    output:
+        polished=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Pypolca/{sample}_pypolca.fasta")
+    params:
+        out_dir=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Pypolca")
+    log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_Pypolca.log")
+    shell:
+        """
+        pypolca run \
+            -a {input.assembly} \
+            -1 {input.r1_clean} -2 {input.r2_clean} \
+            -t {threads} -o {params.out_dir} \
+            -p {wildcards.sample} --careful --force 2>> {log}
+        cp {params.out_dir}/{wildcards.sample}_corrected.fasta {output.polished}
+        """
+ 
+# ── Rotate Genomes to dnaA ────────────────────────────────────────────────────
+rule dnaapler_reorient:
+    conda: "../../envs/environment.yaml"
+    threads: config["dnaapler"]["threads"]
+    resources:
+        mem_gb=config["dnaapler"]["mem_gb"],
+        runtime=config["dnaapler"]["runtime"]
+    input:
+        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Pypolca/{sample}_pypolca.fasta")
+    output:
+        reoriented=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/final/{sample}_final.fasta")
+    params:
+        out_dir=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Dnaapler")
+    log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_Dnaapler.log")
+    shell:
+        """
+        dnaapler all \
+            -i {input.assembly} \
+            -o {params.out_dir} \
+            -p {wildcards.sample} \
+            -t {threads} --force 2>> {log}
+        cp {params.out_dir}/{wildcards.sample}_reoriented.fasta {output.reoriented}
+        """
+ 
 # ── Stats ─────────────────────────────────────────────────────────────────────
+# Autocycler samples: one row from `autocycler table`, as before.
+# Unicycler samples: the same columns, with read stats from the Filtlong reads,
+# NA for the Autocycler clustering columns, and fully_resolved = every contig circular.
 rule assembly_stats:
     conda: "../../envs/environment.yaml"
     threads: config["assembly_stats"]["threads"]
@@ -210,25 +368,51 @@ rule assembly_stats:
         mem_gb=config["assembly_stats"]["mem_gb"],
         runtime=config["assembly_stats"]["runtime"]
     input:
-        consensus=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/autocycler_out/consensus_assembly.fasta"),
-        polished_consensus_assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Polypolish/{sample}_polypolish.fasta")
+        status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_status.txt"),
+        assembly=get_assembly,
+        long_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Filtlong/{sample}_long_clean.fastq.gz"),
+        polished_consensus_assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/final/{sample}_final.fasta")
     output:
         assembly_stats=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/autocycler_assembly_metrics.tsv")
     log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_stats.log")
     shell:
         """
-        assembly_dir=$(dirname $(dirname {input.consensus}))
+        status=$(cat {input.status})
         assembly_date=$(date +%Y%m%d)
-        assembler_version=$(autocycler --version)
-
+ 
         echo -e "path\tinput_read_count\tinput_read_bases\tinput_read_n50\tpass_cluster_count\tfail_cluster_count\toverall_clustering_score\tuntrimmed_cluster_size\tuntrimmed_cluster_distance\ttrimmed_cluster_size\ttrimmed_cluster_median\ttrimmed_cluster_mad\tconsensus_assembly_bases\tconsensus_assembly_unitigs\tconsensus_assembly_fully_resolved\tlibrary_ID\tsample\tassembly_date\tassembler\tassembly_type" > {output.assembly_stats}
-        autocycler table \
-            -a "$assembly_dir" \
-            -n {input.polished_consensus_assembly} | \
-            awk -v library_ID={wildcards.library_ID} \
-                -v sample={wildcards.sample} \
-                -v assembly_date="$assembly_date" \
-                -v assembler="$assembler_version" \
-                -v assembly_type=hybrid \
-                '{{print $0"\t"library_ID"\t"sample"\t"assembly_date"\t"assembler"\t"assembly_type}}' >> {output.assembly_stats} 2>> {log}
+ 
+        if [[ "$status" == "autocycler" ]]; then
+            assembly_dir=$(dirname {input.status})
+            assembler_version=$(autocycler --version)
+            autocycler table \
+                -a "$assembly_dir" \
+                -n {input.polished_consensus_assembly} | \
+                awk -v library_ID={wildcards.library_ID} \
+                    -v sample={wildcards.sample} \
+                    -v assembly_date="$assembly_date" \
+                    -v assembler="$assembler_version" \
+                    -v assembly_type=hybrid \
+                    '{{print $0"\t"library_ID"\t"sample"\t"assembly_date"\t"assembler"\t"assembly_type}}' >> {output.assembly_stats} 2>> {log}
+        else
+            assembler_version=$(unicycler --version 2>&1 | head -n1)
+ 
+            # read count, read bases and read N50 of the Filtlong reads
+            read_stats=$(pigz -dc -p {threads} {input.long_clean} \
+                | awk 'NR % 4 == 2 {{ print length($0) }}' \
+                | sort -rn \
+                | awk '{{ len[NR] = $1; total += $1 }} END {{ run = 0; for (i = 1; i <= NR; i++) {{ run += len[i]; if (run >= total / 2) {{ n50 = len[i]; break }} }} print NR "\t" total "\t" n50 }}')
+ 
+            # total bases and contig count of the final assembly
+            asm_stats=$(awk '/^>/ {{ n++; next }} {{ bases += length($0) }} END {{ print bases "\t" n }}' {input.polished_consensus_assembly})
+ 
+            # fully resolved = every Unicycler contig is circular
+            contigs=$(grep -c '^>' {input.assembly} || true)
+            circular=$(grep -c 'circular=true' {input.assembly} || true)
+            if [[ "$contigs" -gt 0 && "$contigs" -eq "$circular" ]]; then resolved=true; else resolved=false; fi
+ 
+            na="NA\tNA\tNA\tNA\tNA\tNA\tNA\tNA"
+            echo -e "{input.polished_consensus_assembly}\t$read_stats\t$na\t$asm_stats\t$resolved\t{wildcards.library_ID}\t{wildcards.sample}\t$assembly_date\t$assembler_version\thybrid" >> {output.assembly_stats}
+        fi
         """
+ 
