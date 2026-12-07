@@ -23,6 +23,11 @@ autocycler:
   mem_gb: 12
   runtime: 172800
 
+unicycler:
+  threads: 16
+  mem_gb: 4
+  runtime: 43200
+
 polypolish:
   threads: 16
   mem_gb: 5
