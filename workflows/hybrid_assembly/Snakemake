@@ -240,6 +240,11 @@ rule unicycler_hybrid_assembly:
 # otherwise the sample is flagged and this job fails, so it is not polished.
 # Run Snakemake with --keep-going so other samples continue.
 rule check_autocycler_resolved:
+    conda: "../../envs/environment.yaml"
+    threads: config["autocycler_check"]["threads"]
+    resources:
+        mem_gb=config["autocycler_check"]["mem_gb"],
+        runtime=config["autocycler_check"]["runtime"]
     input:
         assembly=get_assembly,
         status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_status.txt")

@@ -43,6 +43,11 @@ dnaapler:
   mem_gb: 2
   runtime: 7200
 
+autocycler_check:
+  threads: 2
+  mem_gb: 2
+  runtime: 3600
+
 assembly_stats:
   threads: 2
   mem_gb: 2
