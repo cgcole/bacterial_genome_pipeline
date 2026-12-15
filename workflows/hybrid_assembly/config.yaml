@@ -22,6 +22,9 @@ autocycler:
   threads: 12
   mem_gb: 12
   runtime: 172800
+  max_mean_contigs: 25        # drop the most fragmented assembly until the average is at or below this
+  input_length_tolerance: 0   # e.g. 0.2 first removes assemblies >20% off the genome size; 0 = off
+  min_input_assemblies: 4     # stop and flag the sample if fewer than this are left
 
 unicycler:
   threads: 16
