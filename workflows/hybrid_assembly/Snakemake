@@ -4,19 +4,61 @@ configfile: "workflows/hybrid_assembly/config.yaml"
 import pandas as pd
 import glob
 import os
+import sys
  
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["OMP_NUM_THREADS"] = "1"
  
 # ── Load samples ─────────────────────────────────────────────────────────────
+# long_read_type is optional: ont_r9, ont_r10, pacbio_clr or pacbio_hifi forces that read type for a
+# sample; an empty cell will run the autocycler default.
+SAMPLE_COLUMNS = ["sample", "library_ID", "short_R1_filename", "short_R2_filename", "long_filename", "long_read_type"]
 samples = pd.concat([
-    pd.read_csv(sample_file, usecols=["sample", "library_ID", "short_R1_filename", "short_R2_filename", "long_filename"])
+    pd.read_csv(sample_file, usecols=lambda c: c in SAMPLE_COLUMNS)
     for sample_file in glob.glob("samples/hybrid_assembly/*.csv")
 ])
+if "long_read_type" not in samples.columns:
+    samples["long_read_type"] = ""
+samples["long_read_type"] = samples["long_read_type"].fillna("").astype(str).str.strip()
  
 # ── Config variables ──────────────────────────────────────────────────────────
 READS_DIR = config["reads_dir"]
 RESULTS_DIR = config["results_dir"]
+
+# ── Long-read types ──────────────────────────────────────────────────────────
+READ_TYPES = ["ont_r9", "ont_r10", "pacbio_clr", "pacbio_hifi"]
+bad_types = samples.loc[~samples["long_read_type"].isin(READ_TYPES + [""]), ["sample", "long_read_type"]]
+if len(bad_types):
+    raise ValueError("long_read_type must be one of " + ", ".join(READ_TYPES) + " or empty:\n" + bad_types.to_string(index=False))
+untyped = samples.loc[samples["long_read_type"] == "", "sample"].tolist()
+if untyped:
+    print(f"NOTE: {len(untyped)} sample(s) have no long_read_type and will be assembled with the no_read_type "
+          "assembler list and Autocycler helper's default read-type settings: " + ", ".join(untyped), file=sys.stderr)
+ 
+# Assemblers run by Autocycler, chosen by the sample's long_read_type. Every sample runs
+# DEFAULT_ASSEMBLERS. Samples with a known read type also run the assemblers made for it:
+#   necat     Oxford Nanopore reads (ont_r9, ont_r10)
+#   shasta    Oxford Nanopore reads (ont_r9, ont_r10; needs Autocycler v0.8.2 or newer)
+#   hifiasm   PacBio HiFi and ONT R10 reads (autocycler helper uses its ONT mode for ont_r10)
+#   lja       PacBio HiFi reads only (NOT INCLUDED DUE TO ENVIRONMENT ISSUES)
+# Samples with no long_read_type (e.g. detection was ambiguous) run DEFAULT_ASSEMBLERS without
+# --read_type, so Autocycler helper uses its default settings (ont_r10).
+DEFAULT_ASSEMBLERS = "raven myloasm miniasm flye metamdbg nextdenovo plassembler canu ilesta redbean"
+ASSEMBLERS_BY_READ_TYPE = {
+    "no_read_type": DEFAULT_ASSEMBLERS,
+    "ont_r9": DEFAULT_ASSEMBLERS + " necat shasta",
+    "ont_r10": DEFAULT_ASSEMBLERS + " necat shasta hifiasm",
+    "pacbio_clr": DEFAULT_ASSEMBLERS,
+    "pacbio_hifi": DEFAULT_ASSEMBLERS + " hifiasm",
+}
+
+def sample_value(column):
+    """A params function that returns this sample's value from the sample sheet ("" if empty)."""
+    return lambda wildcards: samples.loc[samples["sample"] == wildcards.sample, column].values[0]
+
+def sample_assemblers(wildcards):
+    read_type = sample_value("long_read_type")(wildcards)
+    return ASSEMBLERS_BY_READ_TYPE[read_type or "no_read_type"]
  
 # Picks the assembly to check and polish, based on the Autocycler checkpoint's status file.
 # Snakemake only calls this after that checkpoint has run, so it can be defined up here.
@@ -115,6 +157,15 @@ rule filtlong_qc_long_reads:
 # which assembly_stats reads. That file is deliberately not a declared output, so it doesn't force
 # samples assembled before this step existed to re-run, and it survives a failed job for diagnosis.
 # Thresholds can be set under "autocycler:" in config.yaml; the defaults below apply otherwise.
+#
+# The read type comes from the sample sheet's long_read_type column. It is passed to every autocycler
+# helper call as --read_type, and it picks the assembler list (ASSEMBLERS_BY_READ_TYPE above). Both
+# are params, so changing one sample's read type only re-runs that sample. A sample with no
+# long_read_type runs the no_read_type list without --read_type (helper's default settings, ont_r10),
+# and this is noted in its flag log.
+# If autocycler helper exits with an error (usually a program missing from the environment, or an
+# assembler this Autocycler version doesn't have), that assembler is recorded as failed in the flag
+# log and the input assembly report, and the other assemblers carry on.
 checkpoint autocycler_hybrid_assembly:
     conda: "../../envs/environment.yaml"
     threads: config["autocycler"]["threads"]
@@ -127,6 +178,8 @@ checkpoint autocycler_hybrid_assembly:
         status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_status.txt")
     params:
         flag_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_flag.log"),
+        read_type=sample_value("long_read_type"),
+        assemblers=sample_assemblers,
         input_report=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_input_assemblies.tsv"),
         max_mean_contigs=config["autocycler"].get("max_mean_contigs", 25),
         input_length_tolerance=config["autocycler"].get("input_length_tolerance", 0),
@@ -140,21 +193,37 @@ checkpoint autocycler_hybrid_assembly:
         reads={input.long_clean}
         threads={threads}
         jobs=1
-        read_type="ont_r10"
         max_time="30h"
-        assemblers="raven myloasm miniasm flye metamdbg necat nextdenovo plassembler canu ilesta"
         subsets="01 02 03 04"
+
+        # Read type and assembler list from the sample sheet's long_read_type
+        read_type="{params.read_type}"
+        assemblers="{params.assemblers}"
         autocycler_dir={RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler
  
         if (( threads > 128 )); then threads=128; fi
  
-        case $read_type in
-            ont_r9|ont_r10|pacbio_clr|pacbio_hifi) ;;
-            *) echo "Error: read_type must be ont_r9, ont_r10, pacbio_clr or pacbio_hifi" 1>&2; exit 1 ;;
-        esac
+        mkdir -p $(dirname {params.flag_log})
+        if [[ -z "$read_type" ]]; then
+            # No read type: helper's default settings (ont_r10) and the no_read_type assembler list
+            read_type_arg=""
+            echo -e "$(date +%Y-%m-%d)\tno_read_type\tlong_read_type is empty in the sample sheet (detection was ambiguous or failed); assembled with the no_read_type assembler list and autocycler helper's default read-type settings" >> {params.flag_log}
+        else
+            case $read_type in
+                ont_r9|ont_r10|pacbio_clr|pacbio_hifi) ;;
+                *) echo "Error: read_type must be ont_r9, ont_r10, pacbio_clr or pacbio_hifi" 1>&2; exit 1 ;;
+            esac
+            read_type_arg="--read_type $read_type"
+        fi
  
         # Start a fresh log so the depth check below only sees this run
         echo "Autocycler run started $(date)" > {log}
+        echo "Read type: ${{read_type:-none (autocycler helper defaults)}}; assemblers: $assemblers" >> {log}
+
+        # Record the Autocycler version used for this assembly (assembly_stats reads it). Not a
+        # declared output, so samples assembled before this file existed don't re-run.
+        mkdir -p "$autocycler_dir"
+        autocycler --version > "$autocycler_dir"/{wildcards.sample}_autocycler_version.txt
  
         genome_size=$(autocycler helper genome_size --reads "$reads" --threads "$threads")
  
@@ -177,16 +246,23 @@ checkpoint autocycler_hybrid_assembly:
  
         # Step 2: assemble each subsampled file
         mkdir -p {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/input_assemblies
+        helper_errors=""
         for assembler in $assemblers; do
             for i in $subsets; do
-                autocycler helper "$assembler" \
+                if ! autocycler helper "$assembler" \
                     --reads {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/subsampled_reads/sample_"$i".fastq \
                     --out_prefix {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/input_assemblies/"$assembler"_"$i" \
                     --threads "$threads" \
                     --genome_size "$genome_size" \
-                    --min_depth_rel 0.1
+                    $read_type_arg \
+                    --min_depth_rel 0.1; then
+                    helper_errors="$helper_errors${{helper_errors:+,}}${{assembler}}_$i"
+                fi
             done
         done
+        if [[ -n "$helper_errors" ]]; then
+            echo -e "$(date +%Y-%m-%d)\tassembler_errors\tautocycler helper exited with an error for $helper_errors (usually a missing program, or an assembler this Autocycler version doesn't have); the error is in the job's stderr log" >> {params.flag_log}
+        fi
  
         # Step 2b: filter input assemblies (see the comment above this checkpoint)
         max_mean={params.max_mean_contigs}
@@ -458,6 +534,10 @@ rule dnaapler_reorient:
 # NA for the Autocycler clustering columns, and fully_resolved = every contig circular.
 # Both: the last four columns say which assemblers' input assemblies were used, removed by the
 # pre-compress filter, or failed (Unicycler samples get "unicycler" and NA).
+# The assembler column is the version that made the assembly, not the one installed now: Autocycler's
+# comes from the version file autocycler_hybrid_assembly writes, Unicycler's from the unicycler.log it
+# writes next to its assembly. It is NA if that file is missing (e.g. Autocycler samples assembled
+# before the version file existed).
 rule assembly_stats:
     conda: "../../envs/environment.yaml"
     threads: config["assembly_stats"]["threads"]
@@ -486,7 +566,8 @@ rule assembly_stats:
  
         if [[ "$status" == "autocycler" ]]; then
             assembly_dir=$(dirname {input.status})
-            assembler_version=$(autocycler --version)
+            assembler_version=$(cat "$assembly_dir"/{wildcards.sample}_autocycler_version.txt 2>/dev/null || true)
+            assembler_version=${{assembler_version:-NA}}
 
             # Which assemblers went into Autocycler; numbers in brackets are out of the read subsets.
             #   assemblers_used:    assemblies that passed the filter, i.e. what compress actually used
@@ -519,7 +600,8 @@ rule assembly_stats:
                     -v assembler_summary="$assembler_summary" \
                     '{{print $0"\t"library_ID"\t"sample"\t"assembly_date"\t"assembler"\t"assembly_type"\t"assembler_summary}}' >> {output.assembly_stats} 2>> {log}
         else
-            assembler_version=$(unicycler --version 2>&1 | head -n1)
+            assembler_version=$(grep -h 'Unicycler version:' $(dirname {input.assembly})/unicycler.log 2>/dev/null | tail -n1 | sed -E 's/.*Unicycler version: */Unicycler /' || true)
+            assembler_version=${{assembler_version:-NA}}
  
             # read count, read bases and read N50 of the Filtlong reads
             read_stats=$(pigz -dc -p {threads} {input.long_clean} \
