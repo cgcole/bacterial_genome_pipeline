@@ -29,4 +29,5 @@ snakemake \
     --conda-base-path /home/cgcole/miniforge3 \
     --keep-going \
     --rerun-incomplete \
+    --rerun-triggers mtime \
     > logs/snakemake_hybrid_assembly.log 2>&1
