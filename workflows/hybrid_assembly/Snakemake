@@ -27,7 +27,7 @@ RESULTS_DIR = config["results_dir"]
 # Finished genomes are copied here, in the same {library_ID}/hybrid_assembly/{sample} layout as
 # RESULTS_DIR, with assembly_info.tsv listing them all
 COMPLETED_DIR = config["completed_dir"]
- 
+ 
 # ── Long-read types ──────────────────────────────────────────────────────────
 READ_TYPES = ["ont_r9", "ont_r10", "pacbio_clr", "pacbio_hifi"]
 bad_types = samples.loc[~samples["long_read_type"].isin(READ_TYPES + [""]), ["sample", "long_read_type"]]
@@ -54,11 +54,11 @@ ASSEMBLERS_BY_READ_TYPE = {
     "pacbio_clr": DEFAULT_ASSEMBLERS,
     "pacbio_hifi": DEFAULT_ASSEMBLERS + " hifiasm",
 }
- 
+ 
 def sample_value(column):
     """A params function that returns this sample's value from the sample sheet ("" if empty)."""
     return lambda wildcards: samples.loc[samples["sample"] == wildcards.sample, column].values[0]
- 
+ 
 def sample_assemblers(wildcards):
     read_type = sample_value("long_read_type")(wildcards)
     return ASSEMBLERS_BY_READ_TYPE[read_type or "no_read_type"]
@@ -77,12 +77,12 @@ def get_assembly(wildcards):
 # Completed genomes are grouped by the assembler that made the final assembly, which the Autocycler
 # checkpoint's status file gives: Autocycler, or Unicycler for samples too shallow for Autocycler.
 ASSEMBLER_FOLDERS = {"autocycler": "Autocycler", "low_depth": "Unicycler"}
- 
+ 
 def completed_genome(library_ID, sample, status):
     if status not in ASSEMBLER_FOLDERS:
         raise ValueError(f"unexpected Autocycler status '{status}' for {sample}")
     return os.path.join(COMPLETED_DIR, f"{library_ID}/hybrid_assembly/{ASSEMBLER_FOLDERS[status]}/{sample}_final.fasta")
- 
+ 
 # Every sample's completed genome, in its assembler's folder (an input of rule all). The assembler is
 # only known once a sample's Autocycler checkpoint has run, so Snakemake re-evaluates this after each one.
 def completed_genomes(wildcards):
@@ -218,7 +218,7 @@ checkpoint autocycler_hybrid_assembly:
         jobs=1
         max_time="30h"
         subsets="01 02 03 04"
- 
+ 
         # Read type and assembler list from the sample sheet's long_read_type
         read_type="{params.read_type}"
         assemblers="{params.assemblers}"
@@ -242,7 +242,7 @@ checkpoint autocycler_hybrid_assembly:
         # Start a fresh log so the depth check below only sees this run
         echo "Autocycler run started $(date)" > {log}
         echo "Read type: ${{read_type:-none (autocycler helper defaults)}}; assemblers: $assemblers" >> {log}
- 
+ 
         # Record the Autocycler version used for this assembly (assembly_stats reads it). Not a
         # declared output, so samples assembled before this file existed don't re-run.
         mkdir -p "$autocycler_dir"
@@ -295,7 +295,7 @@ checkpoint autocycler_hybrid_assembly:
         removed_dir="$autocycler_dir"/removed_assemblies
         rm -rf "$removed_dir"
         mkdir -p "$removed_dir"
- 
+ 
         # Measure every expected assembly (Autocycler helper deletes the FASTA when an assembler
         # fails or assembles nothing, so a missing FASTA means that run failed)
         measured=$(mktemp)
@@ -312,7 +312,7 @@ checkpoint autocycler_hybrid_assembly:
                 fi
             done
         done
- 
+ 
         # Decide what to keep: optional length check first, then remove the assembly with the most
         # contigs and recalculate, until the kept assemblies average max_mean contigs or fewer
         awk -F'\t' -v OFS='\t' -v max_mean="$max_mean" -v tol="$length_tolerance" '
@@ -336,15 +336,15 @@ checkpoint autocycler_hybrid_assembly:
                 for (i = 1; i <= n; i++) print name[i], asm[i], c[i], b[i], p[i], st[i], why[i]
             }}' "$measured" > {params.input_report}
         rm -f "$measured"
- 
+ 
         for name in $(awk -F'\t' '$6 == "removed" {{ print $1 }}' {params.input_report}); do
             mv "$input_dir"/"$name".* "$removed_dir"/
         done
- 
+ 
         echo -e "\nInput assembly filter (removes the assembly with the most contigs until the average is <= $max_mean; length tolerance $length_tolerance, 0 = off):" >> {log}
         column -t -s $'\t' {params.input_report} >> {log} 2>/dev/null || cat {params.input_report} >> {log}
         echo "" >> {log}
- 
+ 
         kept=$(awk -F'\t' '$6 == "kept"' {params.input_report} | wc -l)
         removed=$(awk -F'\t' '$6 == "removed" {{ print $1 }}' {params.input_report} | paste -sd, -)
         if [[ -n "$removed" ]]; then
@@ -354,7 +354,7 @@ checkpoint autocycler_hybrid_assembly:
             echo -e "$(date +%Y-%m-%d)\ttoo_few_input_assemblies\tonly $kept input assemblies passed the filter (minimum $min_assemblies), see {params.input_report}" >> {params.flag_log}
             exit 1
         fi
- 
+ 
         # Give circular contigs from Plassembler extra clustering weight
         shopt -s nullglob
         for f in {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/input_assemblies/plassembler*.fasta; do
@@ -584,14 +584,14 @@ rule assembly_stats:
  
         # Turns a list of assembly names (flye_01, flye_02, raven_01 ...) into "flye(2),raven(1)"
         summarise() {{ sed -E 's/_[0-9]+$//' | sort | uniq -c | awk '{{ printf "%s%s(%d)", (NR > 1 ? "," : ""), $2, $1 }}'; }}
- 
+ 
         echo -e "path\tinput_read_count\tinput_read_bases\tinput_read_n50\tpass_cluster_count\tfail_cluster_count\toverall_clustering_score\tuntrimmed_cluster_size\tuntrimmed_cluster_distance\ttrimmed_cluster_size\ttrimmed_cluster_median\ttrimmed_cluster_mad\tconsensus_assembly_bases\tconsensus_assembly_unitigs\tconsensus_assembly_fully_resolved\tlibrary_ID\tsample\tassembly_date\tassembler\tassembly_type\tinput_assemblies_used\tassemblers_used\tassemblers_removed\tassemblers_failed" > {output.assembly_stats}
  
         if [[ "$status" == "autocycler" ]]; then
             assembly_dir=$(dirname {input.status})
             assembler_version=$(cat "$assembly_dir"/{wildcards.sample}_autocycler_version.txt 2>/dev/null || true)
             assembler_version=${{assembler_version:-NA}}
- 
+ 
             # Which assemblers went into Autocycler; numbers in brackets are out of the read subsets.
             #   assemblers_used:    assemblies that passed the filter, i.e. what compress actually used
             #   assemblers_removed: taken out by the contig/length filter before compress
@@ -611,7 +611,7 @@ rule assembly_stats:
             assemblers_used=$(printf '%s\n' "$used" | grep . | summarise || true)
             if [[ -z "$used" && ! -f {params.input_report} ]]; then n_used="NA"; assemblers_used="NA"; fi
             assembler_summary="$n_used\t${{assemblers_used:-none}}\t${{assemblers_removed:-none}}\t${{assemblers_failed:-none}}"
- 
+ 
             autocycler table \
                 -a "$assembly_dir" \
                 -n {input.polished_consensus_assembly} | \
@@ -644,7 +644,7 @@ rule assembly_stats:
             echo -e "{input.polished_consensus_assembly}\t$read_stats\t$na\t$asm_stats\t$resolved\t{wildcards.library_ID}\t{wildcards.sample}\t$assembly_date\t$assembler_version\thybrid\tNA\tunicycler\tNA\tNA" >> {output.assembly_stats}
         fi
         """
- 
+ 
 # ── Completed genomes ────────────────────────────────────────────────────────
 # Each finished genome is copied to COMPLETED_DIR/{library_ID}/hybrid_assembly/{assembler}/, where
 # assembler is Autocycler or Unicycler (see ASSEMBLER_FOLDERS). Samples that stop earlier (e.g. an
@@ -652,7 +652,7 @@ rule assembly_stats:
 # re-assembled with deeper reads), its copy in the other assembler's folder is removed. Copying is
 # quick, so it runs on the machine running Snakemake rather than as a cluster job.
 localrules: collect_completed_genome
- 
+ 
 rule collect_completed_genome:
     conda: "../../envs/environment.yaml"
     threads: config["collect_completed_genome"]["threads"]
@@ -679,7 +679,7 @@ rule collect_completed_genome:
         done
         cp {input.final} {output.completed}
         """
- 
+ 
 # COMPLETED_DIR/assembly_info.tsv combines every sample's stats table: one row per finished genome, in
 # sample-sheet order. It is rebuilt at the end of every run, including runs where some samples failed
 # (e.g. --keep-going with an unresolved assembly), so it always lists every genome finished so far.
@@ -706,9 +706,9 @@ def write_assembly_info():
     info.to_csv(info_file + ".tmp", sep="\t", index=False)
     os.replace(info_file + ".tmp", info_file)
     print(f"Wrote {info_file} ({len(info)} genomes)", file=sys.stderr)
- 
+ 
 onsuccess:
     write_assembly_info()
- 
+ 
 onerror:
     write_assembly_info()
