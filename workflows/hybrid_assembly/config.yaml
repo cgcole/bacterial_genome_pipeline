@@ -56,3 +56,8 @@ assembly_stats:
   threads: 2
   mem_gb: 2
   runtime: 3600
+
+collect_completed_genome:
+  threads: 2
+  mem_gb: 2
+  runtime: 3600
