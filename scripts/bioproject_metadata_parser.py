@@ -3,6 +3,7 @@
 import pandas as pd
 import numpy as np
 import os
+import re
 import sys
 import shutil
 import argparse
@@ -48,16 +49,33 @@ def fetch_bioproject_metadata(bioproject):
     os.makedirs("bioproject_metadata", exist_ok=True)
     output_path = f"bioproject_metadata/{bioproject}_SraRunInfo.csv"
 
-    esearch = subprocess.Popen(
-        ["esearch", "-db", "sra", "-query", bioproject], stdout=subprocess.PIPE
+    esearch = subprocess.run(
+        ["esearch", "-db", "sra", "-query", bioproject], capture_output=True, text=True
     )
 
     with open(output_path, "w") as f:
-        subprocess.run(["efetch", "-format", "runinfo"], stdin=esearch.stdout, stdout=f)
+        subprocess.run(
+            ["efetch", "-format", "runinfo"], input=esearch.stdout, stdout=f, text=True
+        )
 
-    esearch.stdout.close()
+    # efetch can lose records without failing, and a download with runs missing puts samples in the
+    # wrong sample table. So stop, before any table is changed, unless every experiment esearch found
+    # is in the download.
+    count = re.search(r"<Count>(\d+)</Count>", esearch.stdout)
+    if count is None:
+        sys.exit(f"Error: esearch failed for {bioproject}; no sample table was changed")
+    try:
+        metadata = pd.read_csv(output_path)
+    except pd.errors.EmptyDataError:
+        metadata = pd.DataFrame(columns=["Experiment"])
+    expected, found = int(count.group(1)), metadata["Experiment"].nunique()
+    if found < expected:
+        sys.exit(
+            f"Error: the runinfo download for {bioproject} has {found} of the {expected} experiments "
+            f"esearch found; no sample table was changed. Run the script again."
+        )
 
-    return pd.read_csv(output_path)
+    return metadata
 
 
 def detect_read_type(run, sample, library_id, args):
@@ -201,8 +219,13 @@ def report_read_types(table, label):
 
 def update_sample_table(path, new_samples, args, read_types):
     """Appends new samples to a sample table (existing rows win), then fills in read types."""
+    existing = None
     if os.path.exists(path):
-        existing = pd.read_csv(path)
+        try:
+            existing = pd.read_csv(path)
+        except pd.errors.EmptyDataError:
+            existing = None  # an emptied table (no header line) is treated as a new one
+    if existing is not None:
         combined = (
             pd.concat([existing, new_samples])
             .drop_duplicates(subset=["BioSample"])
