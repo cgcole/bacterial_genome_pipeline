@@ -24,6 +24,9 @@ samples["long_read_type"] = samples["long_read_type"].fillna("").astype(str).str
 # ── Config variables ──────────────────────────────────────────────────────────
 READS_DIR = config["reads_dir"]
 RESULTS_DIR = config["results_dir"]
+# Finished genomes are copied here, in the same {library_ID}/hybrid_assembly/{sample} layout as
+# RESULTS_DIR, with assembly_info.tsv listing them all
+COMPLETED_DIR = config.get("completed_dir", "completed_genomes")
 
 # ── Long-read types ──────────────────────────────────────────────────────────
 READ_TYPES = ["ont_r9", "ont_r10", "pacbio_clr", "pacbio_hifi"]
@@ -93,6 +96,8 @@ rule all:
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/final/{sample}_final.fasta"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/autocycler_assembly_metrics.tsv"), zip,
+               library_ID=samples["library_ID"], sample=samples["sample"]),
+        expand(os.path.join(COMPLETED_DIR, "{library_ID}/hybrid_assembly/{sample}/{sample}_final.fasta"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"])
  
 # ── QC ────────────────────────────────────────────────────────────────────────
@@ -621,3 +626,48 @@ rule assembly_stats:
             echo -e "{input.polished_consensus_assembly}\t$read_stats\t$na\t$asm_stats\t$resolved\t{wildcards.library_ID}\t{wildcards.sample}\t$assembly_date\t$assembler_version\thybrid\tNA\tunicycler\tNA\tNA" >> {output.assembly_stats}
         fi
         """
+
+# ── Completed genomes ────────────────────────────────────────────────────────
+# Each finished genome is copied to COMPLETED_DIR/{library_ID}/hybrid_assembly/{sample}/. Samples that
+# stop earlier (e.g. an unresolved Autocycler assembly) don't get one. Copying is quick, so it runs
+# on the machine running Snakemake rather than as a cluster job.
+localrules: collect_completed_genome
+
+rule collect_completed_genome:
+    input:
+        final=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/final/{sample}_final.fasta"),
+        assembly_stats=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/autocycler_assembly_metrics.tsv")
+    output:
+        completed=os.path.join(COMPLETED_DIR, "{library_ID}/hybrid_assembly/{sample}/{sample}_final.fasta")
+    shell:
+        """
+        cp {input.final} {output.completed}
+        """
+
+# COMPLETED_DIR/assembly_info.tsv combines every sample's stats table: one row per finished genome, in
+# sample-sheet order. It is rebuilt at the end of every run, including runs where some samples failed
+# (e.g. --keep-going with an unresolved assembly), so it always lists every genome finished so far.
+# It isn't a rule output because a rule that needs every sample's stats would never run while any
+# sample fails. Samples no longer in the sample sheets are left out, and tables from older pipeline
+# versions with fewer columns get NA in the missing ones.
+def write_assembly_info():
+    tables = []
+    for library_ID, sample in zip(samples["library_ID"], samples["sample"]):
+        stats_file = os.path.join(RESULTS_DIR, f"{library_ID}/hybrid_assembly/{sample}/stats/autocycler_assembly_metrics.tsv")
+        completed = os.path.join(COMPLETED_DIR, f"{library_ID}/hybrid_assembly/{sample}/{sample}_final.fasta")
+        if os.path.exists(stats_file) and os.path.exists(completed):
+            tables.append(pd.read_csv(stats_file, sep="\t", dtype=str, keep_default_na=False))
+    if not tables:
+        return
+    info = pd.concat(tables, ignore_index=True).fillna("NA")
+    info_file = os.path.join(COMPLETED_DIR, "assembly_info.tsv")
+    os.makedirs(COMPLETED_DIR, exist_ok=True)
+    info.to_csv(info_file + ".tmp", sep="\t", index=False)
+    os.replace(info_file + ".tmp", info_file)
+    print(f"Wrote {info_file} ({len(info)} genomes)", file=sys.stderr)
+
+onsuccess:
+    write_assembly_info()
+
+onerror:
+    write_assembly_info()

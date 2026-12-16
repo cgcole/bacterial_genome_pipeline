@@ -2,6 +2,7 @@
 samples_dir: samples/hybrid_assembly
 reads_dir: raw_sequencing_reads
 results_dir: results
+completed_dir: completed_genomes
 plassembler_db: /home/cgcole/miniforge3/envs/bacterial_genome_pipeline/plassembler_db
 
 # Default threads per job
