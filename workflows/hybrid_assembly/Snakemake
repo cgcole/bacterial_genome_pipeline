@@ -108,6 +108,8 @@ rule all:
                library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_status.txt"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"]),
+        expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/{sample}_plassembler_status.txt"), zip,
+               library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Polypolish/{sample}_polypolish.fasta"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Pypolca/{sample}_pypolca.fasta"), zip,
@@ -470,7 +472,257 @@ rule check_autocycler_resolved:
         fi
         """
  
+# ── Plasmid recovery (Plassembler) ────────────────────────────────────────────
+# Plassembler assembles plasmids from the long and short reads together. It runs independently of,
+# and in parallel with, Autocycler, so plasmids the long-read assemblers miss (often small ones) can
+# be recovered. It gets the raw long reads rather than the Filtlong reads, because Filtlong's 1 kbp
+# minimum length can remove most of the reads from a small plasmid (Plassembler filters the reads
+# itself with chopper), and the fastp short reads.
+# Plassembler treats contigs longer than its chromosome cutoff (-c) as chromosomes. The cutoff is
+# chromosome_fraction (default 0.5) of the genome size estimate from `autocycler helper genome_size`,
+# the same estimate Autocycler makes, so megaplasmids are not mistaken for chromosomes. If the genome
+# size can't be estimated, Plassembler's default of 1 Mbp is used. Flye and chopper settings follow
+# the sample's long_read_type.
+# The status file says what happened:
+#   plasmids       Plassembler assembled one or more plasmids
+#   no_plasmids    Plassembler ran but found no plasmids
+#   no_chromosome  Plassembler's Flye assembly had no contig longer than the cutoff, so it stopped
+#   failed         Plassembler exited with another error (see logs/{sample}_Plassembler.log)
+# The plasmids file always exists (empty unless the status is plasmids). no_chromosome and failed are
+# recorded in the flag log, and the sample carries on without Plassembler's plasmids rather than
+# stopping. A missing plassembler_db folder is a setup error, so it fails the job instead.
+# Unicycler (low_depth) samples go through the same steps.
+rule plassembler_hybrid_plasmid_assembly:
+    conda: "../../envs/environment.yaml"
+    threads: config["plassembler"]["threads"]
+    resources:
+        mem_gb=config["plassembler"]["mem_gb"],
+        runtime=config["plassembler"]["runtime"]
+    input:
+        long_reads=lambda wildcards: os.path.join(READS_DIR, samples.loc[samples["sample"] == wildcards.sample, "long_filename"].values[0]),
+        long_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Filtlong/{sample}_long_clean.fastq.gz"),
+        r1_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R1_clean.fastq.gz"),
+        r2_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R2_clean.fastq.gz")
+    output:
+        plasmids=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/{sample}_plassembler_plasmids.fasta"),
+        status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/{sample}_plassembler_status.txt")
+    params:
+        out_dir=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/plassembler_out"),
+        flag_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_flag.log"),
+        read_type=sample_value("long_read_type"),
+        db=config["plassembler_db"],
+        chromosome_fraction=config["plassembler"].get("chromosome_fraction", 0.5)
+    log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_Plassembler.log")
+    shell:
+        """
+        set -e
+ 
+        threads={threads}
+        read_type="{params.read_type}"
+        mkdir -p $(dirname {output.status}) $(dirname {params.flag_log})
+ 
+        echo "Plassembler run started $(date)" > {log}
+        if [[ ! -d {params.db} ]]; then
+            echo "Error: plassembler_db folder {params.db} not found (set plassembler_db in config.yaml)" | tee -a {log} 1>&2
+            exit 1
+        fi
+ 
+        # Flye read model and chopper quality filter for the read type, matching the Flye settings
+        # Autocycler helper uses. PacBio CLR reads often carry no real base qualities, so chopper's
+        # quality filter (default Q9) is turned off for them. No read type: Plassembler's defaults
+        # (Flye --nano-hq), the same as Autocycler helper's default (ont_r10).
+        case "$read_type" in
+            ont_r9) read_args="--raw_flag" ;;
+            ont_r10|"") read_args="" ;;
+            pacbio_clr) read_args="--pacbio_model pacbio-raw --min_quality 0" ;;
+            pacbio_hifi) read_args="--pacbio_model pacbio-hifi" ;;
+            *) echo "Error: read_type must be ont_r9, ont_r10, pacbio_clr or pacbio_hifi" 1>&2; exit 1 ;;
+        esac
+ 
+        # Chromosome cutoff from the genome size estimate (see the comment above this rule)
+        genome_size=$(autocycler helper genome_size --reads {input.long_clean} --threads "$threads" 2>> {log} || true)
+        if [[ "$genome_size" =~ ^[0-9]+$ ]]; then
+            chromosome_cutoff=$(awk -v g="$genome_size" -v f={params.chromosome_fraction} 'BEGIN {{ printf "%d", g * f }}')
+        else
+            genome_size="unknown"
+            chromosome_cutoff=1000000
+        fi
+        echo "Read type: ${{read_type:-none (Plassembler defaults)}}; genome size estimate: $genome_size bp; chromosome cutoff (-c): $chromosome_cutoff bp" >> {log}
+ 
+        # Plassembler exits with an error when it finds no chromosome, so its exit code is kept and
+        # checked below instead of stopping the job
+        if plassembler run \
+            -d {params.db} \
+            -l {input.long_reads} \
+            -1 {input.r1_clean} -2 {input.r2_clean} \
+            -o {params.out_dir} \
+            -c "$chromosome_cutoff" \
+            -t "$threads" \
+            -p {wildcards.sample} \
+            $read_args \
+            --force >> {log} 2>&1; then
+            exit_code=0
+        else
+            exit_code=$?
+        fi
+ 
+        plasmids={params.out_dir}/{wildcards.sample}_plasmids.fasta
+        if [[ $exit_code -eq 0 && -s "$plasmids" ]]; then
+            status="plasmids"
+            cp "$plasmids" {output.plasmids}
+        else
+            : > {output.plasmids}
+            if [[ $exit_code -eq 0 ]]; then
+                status="no_plasmids"
+            elif grep -q "No chromosome was ide" {log}; then
+                status="no_chromosome"
+                echo -e "$(date +%Y-%m-%d)\tplassembler_no_chromosome\tPlassembler's Flye assembly had no contig longer than the $chromosome_cutoff bp chromosome cutoff (genome size estimate $genome_size bp), so it stopped; the assembly carries on without Plassembler plasmids" >> {params.flag_log}
+            else
+                status="failed"
+                echo -e "$(date +%Y-%m-%d)\tplassembler_failed\tPlassembler exited with code $exit_code, see {log}; the assembly carries on without Plassembler plasmids" >> {params.flag_log}
+            fi
+        fi
+        echo "Plassembler status: $status (exit code $exit_code)" >> {log}
+        echo "$status" > {output.status}
+        """
+ 
+# Plassembler's contigs are compared with the checked assembly (Autocycler, or Unicycler for low_depth
+# samples) before polishing. Each contig is aligned to the whole assembly, chromosome included, with
+# minimap2 -x asm5 -c, and its coverage is the fraction of its length covered by those alignments
+# (overlapping alignments are merged, so a circular contig that starts at a different position
+# still counts as fully covered). Each contig gets one decision:
+#   skipped                     coverage >= min_coverage (default 0.9): it is already in the assembly,
+#                               whose copy is kept (it is polished with the short reads next)
+#   added                       circular, coverage < min_coverage: appended to the assembly as
+#                               plassembler_<Plassembler contig number>, with length= and circular=true
+#   linear_not_added            linear, coverage < min_coverage: linear contigs are never added
+#   short_reads_only_not_added  circular, coverage < min_coverage, but Plassembler's long-read copy
+#                               number is 0 (no long reads support it). Short-read-only circles can be
+#                               contamination, such as the Illumina PhiX spike-in, so they are only
+#                               listed. Set require_long_read_support: false to add them anyway.
+# The decisions are written to logs/{sample}_plassembler_decisions.tsv, with each contig's length,
+# Plassembler's copy numbers, coverage, alignment identity and the assembly contig it matched best.
+# Added, linear and short-read-only contigs are also recorded in the flag log. If Plassembler found no
+# plasmids (any status other than plasmids), the assembly passes through unchanged.
+rule merge_plassembler_plasmids:
+    conda: "../../envs/environment.yaml"
+    threads: config["plassembler_merge"]["threads"]
+    resources:
+        mem_gb=config["plassembler_merge"]["mem_gb"],
+        runtime=config["plassembler_merge"]["runtime"]
+    input:
+        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_checked.fasta"),
+        plasmids=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/{sample}_plassembler_plasmids.fasta"),
+        plassembler_status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/{sample}_plassembler_status.txt")
+    output:
+        merged=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_merged.fasta"),
+        paf=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/{sample}_plasmids_vs_assembly.paf"),
+        decisions=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_plassembler_decisions.tsv")
+    params:
+        flag_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_flag.log"),
+        min_coverage=config["plassembler_merge"].get("min_coverage", 0.9),
+        require_long_read_support=int(bool(config["plassembler_merge"].get("require_long_read_support", True)))
+    log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_plassembler_merge.log")
+    shell:
+        """
+        set -e
+ 
+        plassembler_status=$(cat {input.plassembler_status})
+        echo "Plassembler plasmid merge started $(date)" > {log}
+        echo -e "plasmid\tlength\tcircular\tshort_copy_number\tlong_copy_number\tcoverage\tidentity\tbest_match\tdecision" > {output.decisions}
+ 
+        if [[ ! -s {input.plasmids} ]]; then
+            cp {input.assembly} {output.merged}
+            : > {output.paf}
+            echo "{wildcards.sample}: no Plassembler plasmids (Plassembler status: $plassembler_status); assembly passed through unchanged" >> {log}
+            exit 0
+        fi
+ 
+        # Align Plassembler's contigs to the whole assembly (primary alignments only)
+        minimap2 -x asm5 -c --secondary=no -t {threads} {input.assembly} {input.plasmids} > {output.paf} 2>> {log}
+ 
+        # Per Plassembler contig: covered bases (aligned intervals merged after sorting by start),
+        # matching bases, alignment length, and the assembly contig with the most matching bases
+        coverage=$(mktemp)
+        added=$(mktemp)
+        sort -t$'\t' -k1,1 -k3,3n {output.paf} | awk -F'\t' -v OFS='\t' '
+            function flush(   t, top) {{
+                if (q == "") return
+                covered += e - s
+                best = "."; top = 0
+                for (t in tm) if (tm[t] > top) {{ top = tm[t]; best = t }}
+                print q, covered, m, b, best
+                split("", tm)
+            }}
+            {{
+                if ($1 != q) {{ flush(); q = $1; s = $3; e = $4; covered = 0; m = 0; b = 0 }}
+                else if ($3 > e) {{ covered += e - s; s = $3; e = $4 }}
+                else if ($4 > e) {{ e = $4 }}
+                m += $10; b += $11; tm[$6] += $10
+            }}
+            END {{ flush() }}' > "$coverage"
+ 
+        # Decide what to do with each contig; added ones go to $added with a new header
+        awk -v OFS='\t' -v min_cov={params.min_coverage} -v need_long={params.require_long_read_support} \
+            -v cov_file="$coverage" -v added="$added" -v table={output.decisions} '
+            function field(name) {{
+                if (match(header, name "=[0-9.]+")) return substr(header, RSTART + length(name) + 1, RLENGTH - length(name) - 1)
+                return "NA"
+            }}
+            function decide(   len, circ, c, ident, short_cn, long_cn, name, decision) {{
+                if (id == "") return
+                len = length(seq)
+                circ = (tolower(header) ~ /circular=true/) ? "true" : "false"
+                c = (id in cov && len > 0) ? cov[id] / len : 0
+                ident = (id in blk && blk[id] > 0) ? sprintf("%.4f", mat[id] / blk[id]) : "NA"
+                short_cn = field("plasmid_copy_number_short")
+                long_cn = field("plasmid_copy_number_long")
+                name = "plassembler_" id
+                if (c >= min_cov) decision = "skipped"
+                else if (circ != "true") decision = "linear_not_added"
+                else if (need_long && long_cn != "NA" && long_cn + 0 == 0) decision = "short_reads_only_not_added"
+                else {{
+                    decision = "added"
+                    printf ">%s length=%d circular=true", name, len > added
+                    if (short_cn != "NA") printf " plasmid_copy_number_short=%sx", short_cn > added
+                    if (long_cn != "NA") printf " plasmid_copy_number_long=%sx", long_cn > added
+                    printf "\\n%s\\n", seq > added
+                }}
+                print name, len, circ, short_cn, long_cn, sprintf("%.4f", c), ident, (id in hit ? hit[id] : "."), decision >> table
+            }}
+            BEGIN {{
+                while ((getline line < cov_file) > 0) {{
+                    split(line, f, "\\t"); cov[f[1]] = f[2]; mat[f[1]] = f[3]; blk[f[1]] = f[4]; hit[f[1]] = f[5]
+                }}
+            }}
+            /^>/ {{ decide(); header = substr($0, 2); split(header, h, " "); id = h[1]; seq = ""; next }}
+            {{ gsub(/[ \\t\\r]/, ""); seq = seq $0 }}
+            END {{ decide() }}' {input.plasmids}
+ 
+        cat {input.assembly} "$added" > {output.merged}
+        rm -f "$coverage" "$added"
+ 
+        # Summary in the log, and the notable decisions in the flag log
+        summarise_decision() {{ awk -F'\t' -v d="$1" '$9 == d {{ printf "%s%s (%s bp, %.0f%% covered)", (n++ ? ", " : ""), $1, $2, 100 * $6 }}' {output.decisions}; }}
+        added_list=$(summarise_decision added)
+        linear_list=$(summarise_decision linear_not_added)
+        short_only_list=$(summarise_decision short_reads_only_not_added)
+        echo "Plassembler status: $plassembler_status; minimum coverage to skip: {params.min_coverage}" >> {log}
+        column -t -s $'\t' {output.decisions} >> {log} 2>/dev/null || cat {output.decisions} >> {log}
+        if [[ -n "$added_list" ]]; then
+            echo -e "$(date +%Y-%m-%d)\tplassembler_plasmids_added\t$added_list added from Plassembler (below the {params.min_coverage} coverage that counts as already in the assembly), see {output.decisions}" >> {params.flag_log}
+        fi
+        if [[ -n "$linear_list" ]]; then
+            echo -e "$(date +%Y-%m-%d)\tplassembler_linear_not_added\tlinear Plassembler contig(s) $linear_list below the {params.min_coverage} coverage cutoff were not added (linear contigs never are), see {output.decisions}" >> {params.flag_log}
+        fi
+        if [[ -n "$short_only_list" ]]; then
+            echo -e "$(date +%Y-%m-%d)\tplassembler_short_reads_only\tcircular Plassembler contig(s) $short_only_list below the {params.min_coverage} coverage cutoff have no long-read support (possible contamination) and were not added, see {output.decisions}" >> {params.flag_log}
+        fi
+        echo "{wildcards.sample}: $(grep -c '^>' {output.merged}) contigs after merging Plassembler plasmids" >> {log}
+        """
+ 
 # ── Polishing ─────────────────────────────────────────────────────────────────
+# Polishing starts from the checked assembly plus any plasmids added from Plassembler.
 rule polypolish_short_read_polishing:
     conda: "../../envs/environment.yaml"
     threads: config["polypolish"]["threads"]
@@ -478,7 +730,7 @@ rule polypolish_short_read_polishing:
         mem_gb=config["polypolish"]["mem_gb"],
         runtime=config["polypolish"]["runtime"]
     input:
-        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_checked.fasta"),
+        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_merged.fasta"),
         r1_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R1_clean.fastq.gz"),
         r2_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R2_clean.fastq.gz")
     output:
@@ -524,7 +776,18 @@ rule pypolca_short_read_polishing:
             -1 {input.r1_clean} -2 {input.r2_clean} \
             -t {threads} -o {params.out_dir} \
             -p {wildcards.sample} --careful --force 2>> {log}
-        cp {params.out_dir}/{wildcards.sample}_corrected.fasta {output.polished}
+        grep '^>' {input.assembly} | sed 's/^>//' > {params.out_dir}/original_headers.txt
+        awk 'NR==FNR{{split($0,a," "); h[a[1]]=$0; next}}
+             /^>/{{if(id!="") out(); id=substr($1,2); seq=""; next}}
+             {{seq=seq $0}}
+             END{{out()}}
+             function out(){{
+                 hd=(id in h ? h[id] : id)
+                 sub(/length=[0-9]+/, "length=" length(seq), hd)
+                 print ">" hd; print seq
+             }}' \
+            {params.out_dir}/original_headers.txt \
+            {params.out_dir}/{wildcards.sample}_corrected.fasta > {output.polished}
         """
  
 # ── Rotate Genomes to dnaA ────────────────────────────────────────────────────
