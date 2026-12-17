@@ -573,26 +573,18 @@ rule record_assembly_route:
  
 # Unicycler assembles samples whose route is low_depth or autocycler_failed. It builds the graph from
 # the short reads and uses the long reads to bridge it.
-# Threads, mem_gb and runtime come from "unicycler:" in config.yaml for low_depth samples, and from
-# "unicycler_fallback:" for autocycler_failed samples (each setting defaults to unicycler:'s).
+# Threads, mem_gb and runtime come from "unicycler:" in config.yaml, like every other rule, for both
+# routes. They are plain config values on purpose: on a cluster each job is its own Snakemake process
+# that works out its threads and resources again, without the checkpoint in its plan, so a value that
+# depends on the route (a checkpoint) silently becomes 0 there.
 # Unicycler uses all the Filtlong reads, and a sample that fell back from Autocycler had at least
-# Autocycler's 25x minimum and often far more, so it can need much more runtime and memory than a
-# low_depth sample.
-UNICYCLER_FALLBACK = config.get("unicycler_fallback") or {}
- 
-def unicycler_resource(name):
-    def get(wildcards):
-        if sample_route(wildcards) == "low_depth":
-            return config["unicycler"][name]
-        return UNICYCLER_FALLBACK.get(name, config["unicycler"][name])
-    return get
- 
+# Autocycler's 25x minimum and often far more, so size "unicycler:" for those samples.
 rule unicycler_hybrid_assembly:
     conda: "../../envs/environment.yaml"
-    threads: unicycler_resource("threads")
+    threads: config["unicycler"]["threads"]
     resources:
-        mem_gb=unicycler_resource("mem_gb"),
-        runtime=unicycler_resource("runtime")
+        mem_gb=config["unicycler"]["mem_gb"],
+        runtime=config["unicycler"]["runtime"]
     input:
         r1_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R1_clean.fastq.gz"),
         r2_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R2_clean.fastq.gz"),

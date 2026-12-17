@@ -31,7 +31,7 @@ autocycler:
 unicycler:
   threads: 16
   mem_gb: 4
-  runtime: 43200
+  runtime: 172800
 
 polypolish:
   threads: 16
@@ -78,11 +78,6 @@ plassembler_merge:
 
 autocycler_fallback:
   min_total_fraction: 0.9
-
-unicycler_fallback:
-  threads: 16
-  mem_gb: 4
-  runtime: 172800
 
 completeness_check:
   min_total_fraction: 0.9
