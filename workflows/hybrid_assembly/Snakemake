@@ -27,6 +27,9 @@ RESULTS_DIR = config["results_dir"]
 # Finished genomes are copied here, in the same {library_ID}/hybrid_assembly/{sample} layout as
 # RESULTS_DIR, with assembly_info.tsv listing them all
 COMPLETED_DIR = config["completed_dir"]
+# Genomes the completeness check calls draft are copied here instead, in the same layout and with their
+# own assembly_info.tsv (optional; default: a draft_genomes folder next to COMPLETED_DIR)
+DRAFT_DIR = config.get("draft_dir") or os.path.join(os.path.dirname(os.path.normpath(COMPLETED_DIR)), "draft_genomes")
  
 # ── Long-read types ──────────────────────────────────────────────────────────
 READ_TYPES = ["ont_r9", "ont_r10", "pacbio_clr", "pacbio_hifi"]
@@ -63,35 +66,83 @@ def sample_assemblers(wildcards):
     read_type = sample_value("long_read_type")(wildcards)
     return ASSEMBLERS_BY_READ_TYPE[read_type or "no_read_type"]
  
-# Picks the assembly to check and polish, based on the Autocycler checkpoint's status file.
-# Snakemake only calls this after that checkpoint has run, so it can be defined up here.
+# ── Assembly routes ───────────────────────────────────────────────────────────
+# After Autocycler, each sample takes one route, which names the assembler whose assembly is polished.
+# Completed genomes are grouped in folders named after that assembler.
+#   autocycler         Autocycler's consensus passed the check below
+#   low_depth          long reads too shallow for Autocycler, so Unicycler was planned from the start
+#   autocycler_failed  Autocycler's consensus failed the check, so the sample fell back to Unicycler
+# Autocycler's consensus passes if it is fully resolved and its total length is at least
+# min_total_fraction of the genome size estimate. Fully resolved alone isn't enough: if a cluster fails
+# Autocycler's QC (e.g. too few input assemblies contained the whole chromosome), the consensus can be
+# missing that replicon and still be fully resolved. min_total_fraction is set under
+# "autocycler_fallback:" in config.yaml and defaults to completeness_check's, so a consensus that the
+# completeness check would call incomplete goes to Unicycler instead.
+# check_autocycler_consensus (a checkpoint) only measures; the route is decided here, in Python, from
+# its measurements while Snakemake plans the run. When a decision is made inside a checkpoint job that
+# has to re-run (e.g. after a threshold changed), Snakemake can schedule the downstream jobs with the
+# old decision. Deciding here means a changed threshold takes effect in a single run, and only the
+# samples whose route changes are redone.
+ROUTE_ASSEMBLER = {
+    "autocycler": "Autocycler",
+    "low_depth": "Unicycler",
+    "autocycler_failed": "Unicycler",
+}
+ASSEMBLY_FILES = {
+    "Autocycler": "assembly/Autocycler/autocycler_out/consensus_assembly.fasta",
+    "Unicycler": "assembly/Unicycler/assembly.fasta",
+}
+AUTOCYCLER_FALLBACK = config.get("autocycler_fallback") or {}
+COMPLETENESS = config.get("completeness_check") or {}
+FALLBACK_MIN_TOTAL_FRACTION = AUTOCYCLER_FALLBACK.get("min_total_fraction", COMPLETENESS.get("min_total_fraction", 0.9))
+ 
+def sample_report(checkpoint, library_ID, sample):
+    """The one-row report a checkpoint wrote for this sample, as a dict. Snakemake calls functions that
+    use this again once the checkpoint has run."""
+    report_file = checkpoint.get(library_ID=library_ID, sample=sample).output.report
+    return pd.read_csv(report_file, sep="\t", dtype=str, keep_default_na=False).iloc[0].to_dict()
+ 
+def autocycler_check(check):
+    """(passed, reason) for Autocycler's consensus, from check_autocycler_consensus's report."""
+    if check["autocycler_status"] != "autocycler":
+        return False, "no Autocycler consensus (long reads too shallow)"
+    genome_size, consensus_bp = int(check["genome_size_estimate"]), int(check["consensus_bp"])
+    pct = 100 * consensus_bp / genome_size
+    problems = []
+    if check["consensus_fully_resolved"] != "true":
+        problems.append(f"consensus is not fully resolved ({check['consensus_unitigs']} unitigs)")
+    if consensus_bp < FALLBACK_MIN_TOTAL_FRACTION * genome_size:
+        problems.append(f"consensus is {consensus_bp} bp, {pct:.1f}% of the genome size estimate "
+                        f"(minimum {100 * FALLBACK_MIN_TOTAL_FRACTION:g}%)")
+    if problems:
+        return False, "; ".join(problems)
+    return True, f"consensus is fully resolved and {pct:.1f}% of the genome size estimate"
+ 
+def assembly_route(library_ID, sample):
+    """(route, reason) for this sample, from the check of Autocycler's consensus."""
+    check = sample_report(checkpoints.check_autocycler_consensus, library_ID, sample)
+    passed, reason = autocycler_check(check)
+    if check["autocycler_status"] != "autocycler":
+        return "low_depth", reason
+    return ("autocycler" if passed else "autocycler_failed"), reason
+ 
+def sample_route(wildcards):
+    return assembly_route(wildcards.library_ID, wildcards.sample)[0]
+ 
+def chosen_assembler(wildcards):
+    return ROUTE_ASSEMBLER[sample_route(wildcards)]
+ 
+# The assembly to polish: Autocycler's consensus or Unicycler's assembly
 def get_assembly(wildcards):
-    status_file = checkpoints.autocycler_hybrid_assembly.get(**wildcards).output.status
-    with open(status_file) as fh:
-        status = fh.read().strip()
     sample_dir = os.path.join(RESULTS_DIR, f"{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}")
-    if status == "low_depth":
-        return os.path.join(sample_dir, "assembly/Unicycler/assembly.fasta")
-    return os.path.join(sample_dir, "assembly/Autocycler/autocycler_out/consensus_assembly.fasta")
+    return os.path.join(sample_dir, ASSEMBLY_FILES[chosen_assembler(wildcards)])
  
-# Completed genomes are grouped by the assembler that made the final assembly, which the Autocycler
-# checkpoint's status file gives: Autocycler, or Unicycler for samples too shallow for Autocycler.
-ASSEMBLER_FOLDERS = {"autocycler": "Autocycler", "low_depth": "Unicycler"}
+# Completed genomes are grouped by the assembler that made the final assembly
+ASSEMBLER_FOLDERS = sorted(set(ROUTE_ASSEMBLER.values()))
  
-def completed_genome(library_ID, sample, status):
-    if status not in ASSEMBLER_FOLDERS:
-        raise ValueError(f"unexpected Autocycler status '{status}' for {sample}")
-    return os.path.join(COMPLETED_DIR, f"{library_ID}/hybrid_assembly/{ASSEMBLER_FOLDERS[status]}/{sample}_final.fasta")
- 
-# Every sample's completed genome, in its assembler's folder (an input of rule all). The assembler is
-# only known once a sample's Autocycler checkpoint has run, so Snakemake re-evaluates this after each one.
-def completed_genomes(wildcards):
-    paths = []
-    for library_ID, sample in zip(samples["library_ID"], samples["sample"]):
-        status_file = checkpoints.autocycler_hybrid_assembly.get(library_ID=library_ID, sample=sample).output.status
-        with open(status_file) as fh:
-            paths.append(completed_genome(library_ID, sample, fh.read().strip()))
-    return paths
+def genome_copy(genome_dir, library_ID, sample, assembler):
+    """Where a finished genome is copied: genome_dir is COMPLETED_DIR or DRAFT_DIR."""
+    return os.path.join(genome_dir, f"{library_ID}/hybrid_assembly/{assembler}/{sample}_final.fasta")
  
 # ── Target rule ───────────────────────────────────────────────────────────────
 rule all:
@@ -110,6 +161,8 @@ rule all:
                library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/{sample}_plassembler_status.txt"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"]),
+        expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_assembly_route.tsv"), zip,
+               library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Polypolish/{sample}_polypolish.fasta"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Pypolca/{sample}_pypolca.fasta"), zip,
@@ -118,7 +171,10 @@ rule all:
                library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/autocycler_assembly_metrics.tsv"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"]),
-        completed_genomes
+        expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_completeness.tsv"), zip,
+               library_ID=samples["library_ID"], sample=samples["sample"]),
+        expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_collected.txt"), zip,
+               library_ID=samples["library_ID"], sample=samples["sample"])
  
 # ── QC ────────────────────────────────────────────────────────────────────────
 rule fastp_qc_short_reads:
@@ -170,6 +226,9 @@ rule filtlong_qc_long_reads:
 # Autocycler is a checkpoint. Its only declared output is a status file:
 #   "autocycler" -> Autocycler finished, consensus_assembly.fasta was written
 #   "low_depth"  -> long reads were too shallow to subsample; Unicycler is used instead
+# Whether a finished consensus is good enough to use is decided afterwards (check_autocycler_consensus
+# and assembly_route), and failed samples go to Unicycler. That check is separate from this job, so
+# changing it never re-runs Autocycler.
 # Problems are recorded in logs/{sample}_assembly_flag.log as: date<TAB>reason<TAB>detail
 #
 # Before compress, the input assemblies are checked (step 2b). Autocycler compress refuses to run
@@ -398,14 +457,142 @@ checkpoint autocycler_hybrid_assembly:
         echo "autocycler" > {output.status}
         """
  
-# Fallback for samples whose long reads are too shallow for Autocycler.
-# Unicycler builds the graph from the short reads and uses the long reads to bridge it.
+# ── Assembly choice ───────────────────────────────────────────────────────────
+# check_autocycler_consensus runs once Autocycler has finished and measures what assembly_route
+# (above) needs: whether consensus_assembly.yaml says the consensus is fully resolved, its unitig
+# count, and the consensus's total length, contig count and largest contig, plus the genome size
+# estimate. The estimate is the --genome_size that autocycler subsample used, read from
+# logs/{sample}_Autocycler.log, or re-estimated with autocycler helper genome_size if the log has
+# none. Samples too shallow for Autocycler get the genome size and NA for the rest. The numbers go to
+# stats/{sample}_autocycler_check.tsv. It is a checkpoint so that Snakemake can read that report while
+# planning the downstream jobs. It is a separate job from Autocycler, so samples whose Autocycler run
+# already finished are checked without being re-assembled. Its threads, mem_gb and runtime come from
+# autocycler_check.
+checkpoint check_autocycler_consensus:
+    conda: "../../envs/environment.yaml"
+    threads: config["autocycler_check"]["threads"]
+    resources:
+        mem_gb=config["autocycler_check"]["mem_gb"],
+        runtime=config["autocycler_check"]["runtime"]
+    input:
+        status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_status.txt"),
+        long_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Filtlong/{sample}_long_clean.fastq.gz")
+    output:
+        report=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_autocycler_check.tsv")
+    params:
+        autocycler_out=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/autocycler_out"),
+        autocycler_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_Autocycler.log")
+    log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_autocycler_check.log")
+    shell:
+        """
+        set -e
+ 
+        status=$(cat {input.status})
+        consensus={params.autocycler_out}/consensus_assembly.fasta
+        yaml={params.autocycler_out}/consensus_assembly.yaml
+        mkdir -p $(dirname {output.report})
+        echo "Autocycler consensus check started $(date); Autocycler status: $status" > {log}
+        case $status in
+            autocycler|low_depth) ;;
+            *) echo "Error: unexpected Autocycler status '$status'" | tee -a {log} 1>&2; exit 1 ;;
+        esac
+ 
+        # Genome size estimate: the last --genome_size autocycler subsample printed, or a new estimate
+        genome_size=$(awk '$1 == "--genome_size" && $2 ~ /^[0-9]+$/ {{ g = $2 }} END {{ print g }}' {params.autocycler_log} 2>/dev/null || true)
+        genome_size_source="Autocycler log"
+        if [[ -z "$genome_size" ]]; then
+            echo "No --genome_size in {params.autocycler_log}, re-estimating it with autocycler helper genome_size" >> {log}
+            genome_size=$(autocycler helper genome_size --reads {input.long_clean} --threads {threads} 2>> {log} || true)
+            genome_size_source="autocycler helper genome_size"
+        fi
+        if ! [[ "$genome_size" =~ ^[0-9]+$ ]] || (( genome_size == 0 )); then
+            echo "Error: no usable genome size estimate (got '$genome_size')" | tee -a {log} 1>&2
+            exit 1
+        fi
+ 
+        # Measure Autocycler's consensus, if Autocycler made one
+        resolved=NA; unitigs=NA; consensus_bp=NA; consensus_contigs=NA; largest_bp=NA
+        if [[ "$status" == "autocycler" ]]; then
+            if [[ ! -s "$consensus" ]]; then
+                echo "Error: $consensus is missing or empty, although Autocycler's status is autocycler" | tee -a {log} 1>&2
+                exit 1
+            fi
+            resolved=$(grep -E '^consensus_assembly_fully_resolved:' "$yaml" | tr -d ' ' | cut -d: -f2 || true)
+            unitigs=$(grep -E '^consensus_assembly_unitigs:' "$yaml" | tr -d ' ' | cut -d: -f2 || true)
+            read -r consensus_bp consensus_contigs largest_bp < <(awk '
+                /^>/ {{ n++; next }}
+                {{ len[n] += length($0) }}
+                END {{ for (i = 1; i <= n; i++) {{ total += len[i]; if (len[i] > top) top = len[i] }} print total + 0, n + 0, top + 0 }}' "$consensus")
+        fi
+ 
+        echo -e "sample\tautocycler_status\tgenome_size_estimate\tgenome_size_source\tconsensus_fully_resolved\tconsensus_unitigs\tconsensus_bp\tconsensus_contigs\tconsensus_largest_contig_bp" > {output.report}
+        echo -e "{wildcards.sample}\t$status\t$genome_size\t$genome_size_source\t${{resolved:-NA}}\t${{unitigs:-NA}}\t$consensus_bp\t$consensus_contigs\t$largest_bp" >> {output.report}
+        column -t -s $'\t' {output.report} >> {log} 2>/dev/null || cat {output.report} >> {log}
+        """
+ 
+# record_assembly_route writes the route assembly_route picked and the reason for it next to the
+# check's numbers in stats/{sample}_assembly_route.tsv (check_genome_completeness and assembly_info.tsv
+# read it), and records fallbacks in the flag log. A changed route re-runs only this record, the
+# completeness check and the copy step, plus whatever the new assembly needs.
+def route_reason(wildcards):
+    return assembly_route(wildcards.library_ID, wildcards.sample)[1]
+ 
+# The check's report is asked for through the checkpoint (rather than by its path), so Snakemake
+# re-plans this job once the check has run. With a plain path, a no-change run re-runs the completeness
+# check and the copy step of every sample.
+def autocycler_check_report(wildcards):
+    return checkpoints.check_autocycler_consensus.get(library_ID=wildcards.library_ID, sample=wildcards.sample).output.report
+ 
+rule record_assembly_route:
+    conda: "../../envs/environment.yaml"
+    threads: config["collect_completed_genome"]["threads"]
+    resources:
+        mem_gb=config["collect_completed_genome"]["mem_gb"],
+        runtime=config["collect_completed_genome"]["runtime"]
+    input:
+        check=autocycler_check_report
+    output:
+        report=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_assembly_route.tsv")
+    params:
+        route=sample_route,
+        assembler=chosen_assembler,
+        reason=route_reason,
+        flag_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_flag.log")
+    shell:
+        """
+        reason={params.reason:q}
+        awk -F'\t' -v OFS='\t' -v route={params.route} -v assembler={params.assembler} -v reason="$reason" '
+            NR == 1 {{ print $0, "route", "assembler", "reason"; next }}
+            {{ print $0, route, assembler, reason }}' {input.check} > {output.report}
+        if [[ "{params.route}" == "autocycler_failed" ]]; then
+            mkdir -p $(dirname {params.flag_log})
+            echo -e "$(date +%Y-%m-%d)\tautocycler_fallback\tAutocycler consensus failed the check ($reason); assembling with Unicycler instead. Autocycler's output is kept in assembly/Autocycler/" >> {params.flag_log}
+        fi
+        """
+ 
+ 
+# Unicycler assembles samples whose route is low_depth or autocycler_failed. It builds the graph from
+# the short reads and uses the long reads to bridge it.
+# Threads, mem_gb and runtime come from "unicycler:" in config.yaml for low_depth samples, and from
+# "unicycler_fallback:" for autocycler_failed samples (each setting defaults to unicycler:'s).
+# Unicycler uses all the Filtlong reads, and a sample that fell back from Autocycler had at least
+# Autocycler's 25x minimum and often far more, so it can need much more runtime and memory than a
+# low_depth sample.
+UNICYCLER_FALLBACK = config.get("unicycler_fallback") or {}
+ 
+def unicycler_resource(name):
+    def get(wildcards):
+        if sample_route(wildcards) == "low_depth":
+            return config["unicycler"][name]
+        return UNICYCLER_FALLBACK.get(name, config["unicycler"][name])
+    return get
+ 
 rule unicycler_hybrid_assembly:
     conda: "../../envs/environment.yaml"
-    threads: config["unicycler"]["threads"]
+    threads: unicycler_resource("threads")
     resources:
-        mem_gb=config["unicycler"]["mem_gb"],
-        runtime=config["unicycler"]["runtime"]
+        mem_gb=unicycler_resource("mem_gb"),
+        runtime=unicycler_resource("runtime")
     input:
         r1_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R1_clean.fastq.gz"),
         r2_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R2_clean.fastq.gz"),
@@ -425,51 +612,33 @@ rule unicycler_hybrid_assembly:
             >> {log} 2>&1
         """
  
-# ── Assembly check ────────────────────────────────────────────────────────────
-# Unicycler assemblies pass straight through (their contig counts are logged).
-# Autocycler assemblies pass only if consensus_assembly.yaml says fully resolved;
-# otherwise the sample is flagged and this job fails, so it is not polished.
-# Run Snakemake with --keep-going so other samples continue.
-rule check_autocycler_resolved:
+# ── Chosen assembly ───────────────────────────────────────────────────────────
+# The assembly the sample's route picked (Autocycler's consensus or Unicycler's assembly) is copied to
+# assembly/{sample}_checked.fasta, which the Plassembler merge and polishing start from. For Unicycler
+# assemblies the contig counts are recorded in the flag log.
+rule copy_chosen_assembly:
     conda: "../../envs/environment.yaml"
     threads: config["autocycler_check"]["threads"]
     resources:
         mem_gb=config["autocycler_check"]["mem_gb"],
         runtime=config["autocycler_check"]["runtime"]
     input:
-        assembly=get_assembly,
-        status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_status.txt")
+        assembly=get_assembly
     output:
         checked=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_checked.fasta")
     params:
+        assembler=chosen_assembler,
         flag_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_flag.log")
     log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_check.log")
     shell:
         """
-        status=$(cat {input.status})
- 
-        if [[ "$status" == "low_depth" ]]; then
-            contigs=$(grep -c '^>' {input.assembly} || true)
-            circular=$(grep -c 'circular=true' {input.assembly} || true)
-            cp {input.assembly} {output.checked}
-            echo -e "$(date +%Y-%m-%d)\tunicycler_result\t$contigs contigs, $circular circular" >> {params.flag_log}
-            echo "{wildcards.sample}: Unicycler assembly passed through ($contigs contigs, $circular circular)" > {log}
-            exit 0
+        contigs=$(grep -c '^>' {input.assembly} || true)
+        circular=$(grep -c 'circular=true' {input.assembly} || true)
+        cp {input.assembly} {output.checked}
+        if [[ "{params.assembler}" != "Autocycler" ]]; then
+            echo -e "$(date +%Y-%m-%d)\t$(echo {params.assembler} | tr 'A-Z' 'a-z')_result\t$contigs contigs, $circular circular" >> {params.flag_log}
         fi
- 
-        yaml=$(dirname {input.assembly})/consensus_assembly.yaml
-        resolved=$(grep -E '^consensus_assembly_fully_resolved:' "$yaml" | tr -d ' ' | cut -d: -f2)
-        unitigs=$(grep -E '^consensus_assembly_unitigs:' "$yaml" | tr -d ' ' | cut -d: -f2)
-        bases=$(grep -E '^consensus_assembly_bases:' "$yaml" | tr -d ' ' | cut -d: -f2)
- 
-        if [[ "$resolved" == "true" ]]; then
-            cp {input.assembly} {output.checked}
-            echo "{wildcards.sample}: Autocycler assembly fully resolved" > {log}
-        else
-            echo -e "$(date +%Y-%m-%d)\tnot_fully_resolved\tAutocycler consensus has $unitigs unitigs, $bases bp; needs manual curation" >> {params.flag_log}
-            echo "{wildcards.sample}: Autocycler assembly NOT fully resolved ($unitigs unitigs), needs manual curation" > {log}
-            exit 1
-        fi
+        echo "{wildcards.sample}: {params.assembler} assembly ($contigs contigs, $circular circular) copied from {input.assembly}" > {log}
         """
  
 # ── Plasmid recovery (Plassembler) ────────────────────────────────────────────
@@ -491,7 +660,7 @@ rule check_autocycler_resolved:
 # The plasmids file always exists (empty unless the status is plasmids). no_chromosome and failed are
 # recorded in the flag log, and the sample carries on without Plassembler's plasmids rather than
 # stopping. A missing plassembler_db folder is a setup error, so it fails the job instead.
-# Unicycler (low_depth) samples go through the same steps.
+# Unicycler samples (low_depth and autocycler_failed) go through the same steps.
 rule plassembler_hybrid_plasmid_assembly:
     conda: "../../envs/environment.yaml"
     threads: config["plassembler"]["threads"]
@@ -586,8 +755,8 @@ rule plassembler_hybrid_plasmid_assembly:
         echo "$status" > {output.status}
         """
  
-# Plassembler's contigs are compared with the checked assembly (Autocycler, or Unicycler for low_depth
-# samples) before polishing. Each contig is aligned to the whole assembly, chromosome included, with
+# Plassembler's contigs are compared with the checked assembly (the one the sample's route picked)
+# before polishing. Each contig is aligned to the whole assembly, chromosome included, with
 # minimap2 -x asm5 -c, and its coverage is the fraction of its length covered by those alignments
 # (overlapping alignments are merged, so a circular contig that starts at a different position
 # still counts as fully covered). Each contig gets one decision:
@@ -814,6 +983,116 @@ rule dnaapler_reorient:
         cp {params.out_dir}/{wildcards.sample}_reoriented.fasta {output.reoriented}
         """
  
+# ── Completeness check ────────────────────────────────────────────────────────
+# Labels each polished genome (assembly/final/{sample}_final.fasta) by comparing it with the genome size
+# estimate from check_autocycler_consensus (via stats/{sample}_assembly_route.tsv):
+#   complete    passes every test below
+#   draft       all the sequence is there but the genome isn't finished: the largest contig is below
+#               min_largest_contig_fraction of the genome size (chromosome in pieces), the largest
+#               contig isn't circular (require_circular_chromosome), or there are more than
+#               max_linear_contigs linear contigs (circular contigs are finished replicons, so they
+#               don't count)
+#   incomplete  total length is below min_total_fraction of the genome size, so part of the genome is
+#               missing
+# A contig counts as circular if its header has circular=true in the final FASTA or in
+# assembly/{sample}_merged.fasta, the assembly that went into polishing. Pypolca and Dnaapler rewrite
+# headers, so the final FASTA alone isn't reliable for this; contigs are matched by name, which
+# polishing keeps.
+# The verdict, the numbers behind it and the reasons go to stats/{sample}_completeness.tsv.
+# collect_genome copies complete genomes to COMPLETED_DIR and drafts to DRAFT_DIR: a draft is still a
+# usable genome, but it is kept apart so it isn't mistaken for a closed one. Incomplete genomes are
+# not copied. Drafts and incomplete genomes are recorded in the flag log and listed in
+# COMPLETED_DIR/flagged_assemblies.tsv with the path of their polished assembly.
+# Thresholds can be set under "completeness_check:" in config.yaml; the defaults below apply otherwise,
+# and the job's threads, mem_gb and runtime default to autocycler_check's. Changing a threshold re-runs
+# only this check and the copy step.
+rule check_genome_completeness:
+    conda: "../../envs/environment.yaml"
+    threads: COMPLETENESS.get("threads", config["autocycler_check"]["threads"])
+    resources:
+        mem_gb=COMPLETENESS.get("mem_gb", config["autocycler_check"]["mem_gb"]),
+        runtime=COMPLETENESS.get("runtime", config["autocycler_check"]["runtime"])
+    input:
+        final=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/final/{sample}_final.fasta"),
+        merged=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_merged.fasta"),
+        route_report=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_assembly_route.tsv")
+    output:
+        report=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_completeness.tsv")
+    params:
+        flag_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_flag.log"),
+        min_total_fraction=COMPLETENESS.get("min_total_fraction", 0.9),
+        min_largest_contig_fraction=COMPLETENESS.get("min_largest_contig_fraction", 0.7),
+        max_linear_contigs=COMPLETENESS.get("max_linear_contigs", 5),
+        require_circular_chromosome=int(bool(COMPLETENESS.get("require_circular_chromosome", True)))
+    log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_completeness_check.log")
+    shell:
+        """
+        set -e
+ 
+        # Route, assembler and genome size estimate from record_assembly_route's report
+        route_field() {{ awk -F'\t' -v col="$1" 'NR == 1 {{ for (i = 1; i <= NF; i++) if ($i == col) c = i; next }} NR == 2 && c {{ print $c }}' {input.route_report}; }}
+        route=$(route_field route)
+        assembler=$(route_field assembler)
+        genome_size=$(route_field genome_size_estimate)
+        echo "{wildcards.sample}: completeness check of the polished $assembler assembly (route $route), $(date)" > {log}
+        if ! [[ "$genome_size" =~ ^[0-9]+$ ]] || (( genome_size == 0 )); then
+            echo "Error: no usable genome size estimate in {input.route_report} (got '$genome_size')" | tee -a {log} 1>&2
+            exit 1
+        fi
+ 
+        # Circular contig names from the merged assembly, then measure the final assembly and decide
+        awk -v OFS='\t' -v sample={wildcards.sample} -v assembler="$assembler" -v route="$route" -v g="$genome_size" \
+            -v merged={input.merged} -v min_total={params.min_total_fraction} -v min_largest={params.min_largest_contig_fraction} \
+            -v max_linear={params.max_linear_contigs} -v need_circular={params.require_circular_chromosome} '
+            function add(list, item) {{ return list (list == "" ? "" : "; ") item }}
+            FILENAME == merged {{
+                if (/^>/ && tolower($0) ~ /circular=true/) {{ split(substr($0, 2), h, " "); circular_name[h[1]] = 1 }}
+                next
+            }}
+            /^>/ {{
+                n++; len[n] = 0; split(substr($0, 2), h, " ")
+                circ[n] = (tolower($0) ~ /circular=true/ || (h[1] in circular_name)) ? 1 : 0
+                next
+            }}
+            n > 0 {{ len[n] += length($0) }}
+            END {{
+                total = 0; ncirc = 0; top = 0
+                for (i = 1; i <= n; i++) {{
+                    total += len[i]; ncirc += circ[i]
+                    if (top == 0 || len[i] > len[top]) top = i
+                }}
+                largest = top ? len[top] : 0
+                linear = n - ncirc
+                incomplete = ""; draft = ""
+                if (total < min_total * g)
+                    incomplete = add(incomplete, sprintf("total length is %.1f%% of the genome size estimate (minimum %g%%)", 100 * total / g, 100 * min_total))
+                if (largest < min_largest * g)
+                    draft = add(draft, sprintf("largest contig is %.1f%% of the genome size estimate (minimum %g%%)", 100 * largest / g, 100 * min_largest))
+                if (need_circular && top && !circ[top])
+                    draft = add(draft, "largest contig is not circular")
+                if (linear > max_linear)
+                    draft = add(draft, sprintf("%d linear contigs (maximum %d)", linear, max_linear))
+                verdict = "complete"
+                if (draft != "") verdict = "draft"
+                if (incomplete != "") verdict = "incomplete"
+                reasons = incomplete
+                if (draft != "") reasons = add(reasons, draft)
+                if (reasons == "") reasons = "."
+                print "sample", "assembler", "route", "verdict", "genome_size_estimate", "total_bp", "pct_of_genome_size", "largest_contig_bp", "largest_contig_pct_of_genome_size", "largest_contig_circular", "contigs", "circular_contigs", "linear_contigs", "reasons"
+                print sample, assembler, route, verdict, g, total, sprintf("%.1f", 100 * total / g), largest, sprintf("%.1f", 100 * largest / g), ((top && circ[top]) ? "yes" : "no"), n + 0, ncirc + 0, linear + 0, reasons
+            }}' {input.merged} {input.final} > {output.report}
+ 
+        column -t -s $'\t' {output.report} >> {log} 2>/dev/null || cat {output.report} >> {log}
+        verdict=$(awk -F'\t' 'NR == 2 {{ print $4 }}' {output.report})
+        reasons=$(awk -F'\t' 'NR == 2 {{ print $NF }}' {output.report})
+        case $verdict in
+            complete) ;;
+            draft) echo -e "$(date +%Y-%m-%d)\tdraft_assembly\tpolished $assembler assembly (route $route) is a draft: $reasons (genome size estimate $genome_size bp); copied to the draft genomes" >> {params.flag_log} ;;
+            *) echo -e "$(date +%Y-%m-%d)\t${{verdict}}_assembly\tpolished $assembler assembly (route $route) is $verdict: $reasons (genome size estimate $genome_size bp); not copied to the completed or draft genomes" >> {params.flag_log} ;;
+        esac
+        echo "{wildcards.sample}: $verdict" >> {log}
+        """
+ 
 # ── Stats ─────────────────────────────────────────────────────────────────────
 # Autocycler samples: one row from `autocycler table`, as before.
 # Unicycler samples: the same columns, with read stats from the Filtlong reads,
@@ -824,6 +1103,9 @@ rule dnaapler_reorient:
 # comes from the version file autocycler_hybrid_assembly writes, Unicycler's from the unicycler.log it
 # writes next to its assembly. It is NA if that file is missing (e.g. Autocycler samples assembled
 # before the version file existed).
+# The route (e.g. low_depth vs autocycler_failed for Unicycler) and the completeness verdict are added
+# to assembly_info.tsv by write_assembly_info, from record_assembly_route's and
+# check_genome_completeness's reports.
 rule assembly_stats:
     conda: "../../envs/environment.yaml"
     threads: config["assembly_stats"]["threads"]
@@ -831,18 +1113,18 @@ rule assembly_stats:
         mem_gb=config["assembly_stats"]["mem_gb"],
         runtime=config["assembly_stats"]["runtime"]
     input:
-        status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_status.txt"),
         assembly=get_assembly,
         long_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Filtlong/{sample}_long_clean.fastq.gz"),
         polished_consensus_assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/final/{sample}_final.fasta")
     output:
         assembly_stats=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/autocycler_assembly_metrics.tsv")
     params:
+        assembler=chosen_assembler,
+        autocycler_dir=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler"),
         input_report=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_input_assemblies.tsv")
     log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_stats.log")
     shell:
         """
-        status=$(cat {input.status})
         assembly_date=$(date +%Y%m%d)
  
         # Turns a list of assembly names (flye_01, flye_02, raven_01 ...) into "flye(2),raven(1)"
@@ -850,8 +1132,8 @@ rule assembly_stats:
  
         echo -e "path\tinput_read_count\tinput_read_bases\tinput_read_n50\tpass_cluster_count\tfail_cluster_count\toverall_clustering_score\tuntrimmed_cluster_size\tuntrimmed_cluster_distance\ttrimmed_cluster_size\ttrimmed_cluster_median\ttrimmed_cluster_mad\tconsensus_assembly_bases\tconsensus_assembly_unitigs\tconsensus_assembly_fully_resolved\tlibrary_ID\tsample\tassembly_date\tassembler\tassembly_type\tinput_assemblies_used\tassemblers_used\tassemblers_removed\tassemblers_failed" > {output.assembly_stats}
  
-        if [[ "$status" == "autocycler" ]]; then
-            assembly_dir=$(dirname {input.status})
+        if [[ "{params.assembler}" == "Autocycler" ]]; then
+            assembly_dir={params.autocycler_dir}
             assembler_version=$(cat "$assembly_dir"/{wildcards.sample}_autocycler_version.txt 2>/dev/null || true)
             assembler_version=${{assembler_version:-NA}}
  
@@ -909,66 +1191,136 @@ rule assembly_stats:
         """
  
 # ── Completed genomes ────────────────────────────────────────────────────────
-# Each finished genome is copied to COMPLETED_DIR/{library_ID}/hybrid_assembly/{assembler}/, where
-# assembler is Autocycler or Unicycler (see ASSEMBLER_FOLDERS). Samples that stop earlier (e.g. an
-# unresolved Autocycler assembly) don't get one. If a sample's assembler changes (e.g. it is
-# re-assembled with deeper reads), its copy in the other assembler's folder is removed. Copying is
-# quick, so it runs on the machine running Snakemake rather than as a cluster job.
-localrules: collect_completed_genome
+# collect_genome copies each polished genome to {library_ID}/hybrid_assembly/{assembler}/ in
+# COMPLETED_DIR if the completeness check calls it complete, or in DRAFT_DIR if it calls it a draft,
+# where assembler is Autocycler or Unicycler (see ROUTE_ASSEMBLER). Incomplete genomes aren't
+# copied: the job fails (run with --keep-going so other samples continue), so the sample shows up as
+# an error. A sample keeps at most one copy: if its assembler or verdict changes (e.g. it is
+# re-assembled with deeper reads, or a threshold changed), the copy in the old folder is removed, and
+# an incomplete genome loses any copy an earlier run made. Emptied folders are left in place, because
+# removing one could delete the folder of a copy job running at the same time.
+# The folder depends on the verdict, which is only known when this job runs, so the copy isn't a
+# declared output. The job's output is stats/{sample}_collected.txt, which records where the genome
+# was copied. If you delete a copied genome, delete that file too (or use --forcerun collect_genome)
+# to copy it again.
+# Copying is quick, so it runs on the machine running Snakemake rather than as a cluster job, as does
+# record_assembly_route, which only writes a report. Its threads, mem_gb and runtime come from
+# collect_completed_genome.
+localrules: collect_genome, record_assembly_route
  
-rule collect_completed_genome:
+def other_genome_copies(wildcards):
+    """Every place this sample's genome could have been copied to, in COMPLETED_DIR and DRAFT_DIR."""
+    return " ".join(genome_copy(genome_dir, wildcards.library_ID, wildcards.sample, folder)
+                    for genome_dir in (COMPLETED_DIR, DRAFT_DIR) for folder in ASSEMBLER_FOLDERS)
+ 
+rule collect_genome:
     conda: "../../envs/environment.yaml"
     threads: config["collect_completed_genome"]["threads"]
     resources:
         mem_gb=config["collect_completed_genome"]["mem_gb"],
         runtime=config["collect_completed_genome"]["runtime"]
-    wildcard_constraints:
-        assembler="|".join(ASSEMBLER_FOLDERS.values()),
-        sample="[^/]+"
     input:
         final=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/final/{sample}_final.fasta"),
-        assembly_stats=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/autocycler_assembly_metrics.tsv")
+        assembly_stats=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/autocycler_assembly_metrics.tsv"),
+        completeness=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_completeness.tsv")
     output:
-        completed=os.path.join(COMPLETED_DIR, "{library_ID}/hybrid_assembly/{assembler}/{sample}_final.fasta")
+        collected=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_collected.txt")
     params:
-        other_copies=lambda wildcards: " ".join(
-            os.path.join(COMPLETED_DIR, f"{wildcards.library_ID}/hybrid_assembly/{folder}/{wildcards.sample}_final.fasta")
-            for folder in ASSEMBLER_FOLDERS.values() if folder != wildcards.assembler)
+        completed_dir=COMPLETED_DIR,
+        draft_dir=DRAFT_DIR,
+        all_copies=other_genome_copies
     shell:
         """
-        for old_copy in {params.other_copies}; do
-            rm -f "$old_copy"
-            rmdir "$(dirname "$old_copy")" 2>/dev/null || true
+        # Assembler and verdict from check_genome_completeness's report
+        assembler=$(awk -F'\t' 'NR == 2 {{ print $2 }}' {input.completeness})
+        verdict=$(awk -F'\t' 'NR == 2 {{ print $4 }}' {input.completeness})
+        case $verdict in
+            complete) copy={params.completed_dir}/{wildcards.library_ID}/hybrid_assembly/$assembler/{wildcards.sample}_final.fasta ;;
+            draft) copy={params.draft_dir}/{wildcards.library_ID}/hybrid_assembly/$assembler/{wildcards.sample}_final.fasta ;;
+            *) copy="" ;;
+        esac
+        for old_copy in {params.all_copies}; do
+            if [[ "$old_copy" != "$copy" ]]; then rm -f "$old_copy"; fi
         done
-        cp {input.final} {output.completed}
+        if [[ -z "$copy" ]]; then
+            reasons=$(awk -F'\t' 'NR == 2 {{ print $NF }}' {input.completeness})
+            echo "{wildcards.sample} is not copied to the completed or draft genomes because its assembly is ${{verdict:-not checked}}: $reasons (see {input.completeness})" >&2
+            exit 1
+        fi
+        mkdir -p $(dirname "$copy")
+        cp {input.final} "$copy"
+        echo -e "$verdict\t$copy" > {output.collected}
         """
  
-# COMPLETED_DIR/assembly_info.tsv combines every sample's stats table: one row per finished genome, in
-# sample-sheet order. It is rebuilt at the end of every run, including runs where some samples failed
-# (e.g. --keep-going with an unresolved assembly), so it always lists every genome finished so far.
-# It isn't a rule output because a rule that needs every sample's stats would never run while any
-# sample fails. Samples no longer in the sample sheets are left out, and tables from older pipeline
-# versions with fewer columns get NA in the missing ones.
+# COMPLETED_DIR/assembly_info.tsv combines the stats tables of every complete genome, and
+# DRAFT_DIR/assembly_info.tsv those of every draft: one row per copied genome, in sample-sheet order.
+# Each row also gets the sample's route and the reason for it from record_assembly_route
+# (assembly_route, so a planned Unicycler assembly, low_depth, can be told apart from a fallback,
+# autocycler_failed), and the completeness check's verdict, numbers and reasons.
+# COMPLETED_DIR/flagged_assemblies.tsv lists every draft and incomplete genome, with the reasons, the
+# path of its polished assembly, and where it was copied. These files are rebuilt at the end of every
+# run, including runs where some samples failed (e.g. --keep-going), so they always list every genome
+# finished so far, and a file with nothing left to list is removed (once any sample has been checked).
+# They aren't rule outputs because a rule that needs every sample's stats would never run while any
+# sample fails. Samples no longer in the sample sheets, or not yet through the completeness check, are
+# left out, and tables from older pipeline versions with fewer columns get NA in the missing ones.
+ROUTE_INFO_COLUMNS = {"route": "assembly_route", "reason": "assembly_route_reason"}
+COMPLETENESS_INFO_COLUMNS = {"verdict": "completeness", "genome_size_estimate": "genome_size_estimate",
+                             "pct_of_genome_size": "pct_of_genome_size",
+                             "largest_contig_pct_of_genome_size": "largest_contig_pct_of_genome_size",
+                             "reasons": "completeness_reasons"}
+ 
+def read_report(path):
+    """The first row of a one-sample report TSV, or None if there is none."""
+    if not os.path.exists(path):
+        return None
+    table = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+    return table.iloc[0] if len(table) else None
+ 
+def write_genome_table(table, genome_dir, file_name):
+    path = os.path.join(genome_dir, file_name)
+    os.makedirs(genome_dir, exist_ok=True)
+    table.to_csv(path + ".tmp", sep="\t", index=False)
+    os.replace(path + ".tmp", path)
+    print(f"Wrote {path} ({len(table)} genomes)", file=sys.stderr)
+ 
 def write_assembly_info():
-    tables = []
+    info = {"complete": [], "draft": []}
+    flagged = []
+    checked = 0
     for library_ID, sample in zip(samples["library_ID"], samples["sample"]):
         sample_dir = os.path.join(RESULTS_DIR, f"{library_ID}/hybrid_assembly/{sample}")
+        route = read_report(os.path.join(sample_dir, f"stats/{sample}_assembly_route.tsv"))
+        completeness = read_report(os.path.join(sample_dir, f"stats/{sample}_completeness.tsv"))
         stats_file = os.path.join(sample_dir, "stats/autocycler_assembly_metrics.tsv")
-        status_file = os.path.join(sample_dir, f"assembly/Autocycler/{sample}_status.txt")
-        if not (os.path.exists(stats_file) and os.path.exists(status_file)):
+        if route is None or completeness is None or route["route"] not in ROUTE_ASSEMBLER:
             continue
-        with open(status_file) as fh:
-            status = fh.read().strip()
-        if status in ASSEMBLER_FOLDERS and os.path.exists(completed_genome(library_ID, sample, status)):
-            tables.append(pd.read_csv(stats_file, sep="\t", dtype=str, keep_default_na=False))
-    if not tables:
-        return
-    info = pd.concat(tables, ignore_index=True).fillna("NA")
-    info_file = os.path.join(COMPLETED_DIR, "assembly_info.tsv")
-    os.makedirs(COMPLETED_DIR, exist_ok=True)
-    info.to_csv(info_file + ".tmp", sep="\t", index=False)
-    os.replace(info_file + ".tmp", info_file)
-    print(f"Wrote {info_file} ({len(info)} genomes)", file=sys.stderr)
+        checked += 1
+        verdict = completeness["verdict"]
+        copy_path = genome_copy(DRAFT_DIR if verdict == "draft" else COMPLETED_DIR, library_ID, sample, completeness["assembler"])
+        copied = verdict in info and os.path.exists(copy_path)
+        if verdict != "complete":
+            final = os.path.join(sample_dir, f"assembly/final/{sample}_final.fasta")
+            flagged.append({"library_ID": library_ID, **completeness.to_dict(),
+                            "assembly_route_reason": route["reason"],
+                            "polished_assembly": final if os.path.exists(final) else "NA",
+                            "copied_to": copy_path if copied else "not copied"})
+        if copied and os.path.exists(stats_file):
+            table = pd.read_csv(stats_file, sep="\t", dtype=str, keep_default_na=False)
+            for report_column, info_column in ROUTE_INFO_COLUMNS.items():
+                table[info_column] = route[report_column]
+            for report_column, info_column in COMPLETENESS_INFO_COLUMNS.items():
+                table[info_column] = completeness[report_column]
+            info[verdict].append(table)
+    tables = [(pd.concat(info["complete"], ignore_index=True).fillna("NA") if info["complete"] else None, COMPLETED_DIR, "assembly_info.tsv"),
+              (pd.concat(info["draft"], ignore_index=True).fillna("NA") if info["draft"] else None, DRAFT_DIR, "assembly_info.tsv"),
+              (pd.DataFrame(flagged) if flagged else None, COMPLETED_DIR, "flagged_assemblies.tsv")]
+    for table, genome_dir, file_name in tables:
+        if table is not None:
+            write_genome_table(table, genome_dir, file_name)
+        elif checked and os.path.exists(os.path.join(genome_dir, file_name)):
+            os.remove(os.path.join(genome_dir, file_name))
+            print(f"Removed {os.path.join(genome_dir, file_name)} (no genomes left to list)", file=sys.stderr)
  
 onsuccess:
     write_assembly_info()

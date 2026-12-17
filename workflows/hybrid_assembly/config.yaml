@@ -3,6 +3,7 @@ samples_dir: samples/hybrid_assembly
 reads_dir: raw_sequencing_reads
 results_dir: results
 completed_dir: completed_genomes
+draft_dir: draft_genomes
 plassembler_db: /home/cgcole/miniforge3/envs/bacterial_genome_pipeline/plassembler_db
 
 # Default threads per job
@@ -61,3 +62,33 @@ collect_completed_genome:
   threads: 2
   mem_gb: 2
   runtime: 3600
+
+plassembler:
+  threads: 16
+  mem_gb: 4
+  runtime: 43200
+  chromosome_fraction: 0.5           # optional
+
+plassembler_merge:
+  threads: 4
+  mem_gb: 8
+  runtime: 3600
+  min_coverage: 0.9                  # optional
+  require_long_read_support: true    # optional
+
+autocycler_fallback:
+  min_total_fraction: 0.9
+
+unicycler_fallback:
+  threads: 16
+  mem_gb: 4
+  runtime: 172800
+
+completeness_check:
+  min_total_fraction: 0.9
+  min_largest_contig_fraction: 0.7
+  max_linear_contigs: 5
+  require_circular_chromosome: true
+  threads: 1
+  mem_gb: 2
+  runtime: 3600  
