@@ -74,7 +74,7 @@ plassembler_merge:
   mem_gb: 8
   runtime: 3600
   min_coverage: 0.9                  # optional
-  require_long_read_support: true    # optional
+  require_long_read_support: false    # optional
 
 autocycler_fallback:
   min_total_fraction: 0.9
