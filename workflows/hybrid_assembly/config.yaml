@@ -65,7 +65,7 @@ collect_completed_genome:
 
 plassembler:
   threads: 16
-  mem_gb: 4
+  mem_gb: 7
   runtime: 43200
   chromosome_fraction: 0.5           # optional
 

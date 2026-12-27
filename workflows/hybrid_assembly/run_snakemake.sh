@@ -30,4 +30,5 @@ snakemake \
     --keep-going \
     --rerun-incomplete \
     --rerun-triggers mtime \
+    "$@" \
     > logs/hybrid_assembly/snakemake_hybrid_assembly.log 2>&1

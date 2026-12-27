@@ -12,6 +12,10 @@ samples = pd.concat([
     pd.read_csv(sample_file, usecols=["sample", "library_ID", "short_R1_filename", "short_R2_filename"])
     for sample_file in glob.glob("samples/short_assembly/*.csv")
 ])
+# Reads are looked up by sample name, so each name can only be used once
+repeated = samples.loc[samples["sample"].duplicated(), "sample"].unique()
+if len(repeated):
+    raise ValueError("Sample names must be unique. Rename these in the sample sheets: " + ", ".join(map(str, repeated)))
 
 # ── Config variables ──────────────────────────────────────────────────────────
 READS_DIR = config["reads_dir"]

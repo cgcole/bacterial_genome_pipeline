@@ -1,4 +1,3 @@
-
 configfile: "workflows/hybrid_assembly/config.yaml"
  
 import pandas as pd
@@ -17,6 +16,12 @@ samples = pd.concat([
     pd.read_csv(sample_file, usecols=lambda c: c in SAMPLE_COLUMNS)
     for sample_file in glob.glob("samples/hybrid_assembly/*.csv")
 ])
+
+# Reads are looked up by sample name, so each name can only be used once
+repeated = samples.loc[samples["sample"].duplicated(), "sample"].unique()
+if len(repeated):
+    raise ValueError("Sample names must be unique. Rename these in the sample sheets: " + ", ".join(map(str, repeated)))
+
 if "long_read_type" not in samples.columns:
     samples["long_read_type"] = ""
 samples["long_read_type"] = samples["long_read_type"].fillna("").astype(str).str.strip()
@@ -121,6 +126,8 @@ def autocycler_check(check):
 def assembly_route(library_ID, sample):
     """(route, reason) for this sample, from the check of Autocycler's consensus."""
     check = sample_report(checkpoints.check_autocycler_consensus, library_ID, sample)
+    if check["autocycler_status"] == "autocycler_failed":
+        return "autocycler_failed", "Autocycler did not finish, see its log"
     passed, reason = autocycler_check(check)
     if check["autocycler_status"] != "autocycler":
         return "low_depth", reason
@@ -144,6 +151,18 @@ def genome_copy(genome_dir, library_ID, sample, assembler):
     """Where a finished genome is copied: genome_dir is COMPLETED_DIR or DRAFT_DIR."""
     return os.path.join(genome_dir, f"{library_ID}/hybrid_assembly/{assembler}/{sample}_final.fasta")
  
+# Cow satellite DNA (from growth medium) and the Illumina PhiX control, screened out of the assemblies
+CONTAMINANTS = "workflows/hybrid_assembly/contaminants.fasta"
+# Shell function that prints the names of the contigs in a FASTA that are at least half contaminant
+CONTAMINATED_FUNCTION = r"""contaminated_contigs() {
+            minimap2 -c -k 11 -w 3 -m 20 -s 40 -N 50 CONTAMINANTS_FILE "$1" | sort -t$'\t' -k1,1 -k3,3n | awk -F'\t' '
+                function flush() { if (q != "" && covered + e - s >= 0.5 * len) print q }
+                $1 != q { flush(); q = $1; len = $2; s = $3; e = $4; covered = 0; next }
+                $3 > e { covered += e - s; s = $3; e = $4; next }
+                $4 > e { e = $4 }
+                END { flush() }'
+        }""".replace("CONTAMINANTS_FILE", CONTAMINANTS)
+
 # ── Target rule ───────────────────────────────────────────────────────────────
 rule all:
     input:
@@ -172,6 +191,8 @@ rule all:
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/autocycler_assembly_metrics.tsv"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_completeness.tsv"), zip,
+               library_ID=samples["library_ID"], sample=samples["sample"]),
+        expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_plasmid_check.tsv"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"]),
         expand(os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_collected.txt"), zip,
                library_ID=samples["library_ID"], sample=samples["sample"])
@@ -327,7 +348,8 @@ checkpoint autocycler_hybrid_assembly:
             echo -e "$(date +%Y-%m-%d)\tsubsample_failed\tautocycler subsample failed, see {log}" >> {params.flag_log}
             exit 1
         fi
- 
+
+
         # Step 2: assemble each subsampled file
         mkdir -p {RESULTS_DIR}/{wildcards.library_ID}/hybrid_assembly/{wildcards.sample}/assembly/Autocycler/input_assemblies
         helper_errors=""
@@ -348,6 +370,10 @@ checkpoint autocycler_hybrid_assembly:
             echo -e "$(date +%Y-%m-%d)\tassembler_errors\tautocycler helper exited with an error for $helper_errors (usually a missing program, or an assembler this Autocycler version doesn't have); the error is in the job's stderr log" >> {params.flag_log}
         fi
  
+        # If Autocycler gives up from here on (exit code 1), use Unicycler instead of failing the job
+        trap 'if (( $? == 1 )); then echo "autocycler_failed" > {output.status}; exit 0; fi' EXIT
+        
+
         # Step 2b: filter input assemblies (see the comment above this checkpoint)
         max_mean={params.max_mean_contigs}
         length_tolerance={params.input_length_tolerance}
@@ -481,7 +507,8 @@ checkpoint check_autocycler_consensus:
         report=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_autocycler_check.tsv")
     params:
         autocycler_out=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/autocycler_out"),
-        autocycler_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_Autocycler.log")
+        autocycler_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_Autocycler.log"),
+        input_report=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Autocycler/{sample}_input_assemblies.tsv")
     log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_autocycler_check.log")
     shell:
         """
@@ -493,7 +520,7 @@ checkpoint check_autocycler_consensus:
         mkdir -p $(dirname {output.report})
         echo "Autocycler consensus check started $(date); Autocycler status: $status" > {log}
         case $status in
-            autocycler|low_depth) ;;
+            autocycler|low_depth|autocycler_failed) ;;
             *) echo "Error: unexpected Autocycler status '$status'" | tee -a {log} 1>&2; exit 1 ;;
         esac
  
@@ -505,6 +532,15 @@ checkpoint check_autocycler_consensus:
             genome_size=$(autocycler helper genome_size --reads {input.long_clean} --threads {threads} 2>> {log} || true)
             genome_size_source="autocycler helper genome_size"
         fi
+
+        # Use the median length of Autocycler's input assemblies instead, if there are at least 3
+        # (Plassembler is left out, because it only assembles plasmids)
+        median=$(awk -F'\t' '$2 != "plassembler" && $4 > 0 {{ print $4 }}' {params.input_report} 2>/dev/null | sort -n | awk '{{ a[NR] = $1 }} END {{ if (NR >= 3) printf "%d", (a[int((NR + 1) / 2)] + a[int(NR / 2) + 1]) / 2 }}' || true)
+        if [[ -n "$median" ]]; then
+            genome_size=$median
+            genome_size_source="median of the input assemblies"
+        fi
+
         if ! [[ "$genome_size" =~ ^[0-9]+$ ]] || (( genome_size == 0 )); then
             echo "Error: no usable genome size estimate (got '$genome_size')" | tee -a {log} 1>&2
             exit 1
@@ -607,7 +643,8 @@ rule unicycler_hybrid_assembly:
 # ── Chosen assembly ───────────────────────────────────────────────────────────
 # The assembly the sample's route picked (Autocycler's consensus or Unicycler's assembly) is copied to
 # assembly/{sample}_checked.fasta, which the Plassembler merge and polishing start from. For Unicycler
-# assemblies the contig counts are recorded in the flag log.
+# assemblies the contig counts are recorded in the flag log. Contigs that are at least half cow satellite DNA
+# or PhiX (contaminants.fasta) are left out, whether linear or circular, and named in the flag log.
 rule copy_chosen_assembly:
     conda: "../../envs/environment.yaml"
     threads: config["autocycler_check"]["threads"]
@@ -615,7 +652,8 @@ rule copy_chosen_assembly:
         mem_gb=config["autocycler_check"]["mem_gb"],
         runtime=config["autocycler_check"]["runtime"]
     input:
-        assembly=get_assembly
+        assembly=get_assembly,
+        contaminants=CONTAMINANTS
     output:
         checked=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_checked.fasta")
     params:
@@ -624,35 +662,41 @@ rule copy_chosen_assembly:
     log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_check.log")
     shell:
         """
-        contigs=$(grep -c '^>' {input.assembly} || true)
-        circular=$(grep -c 'circular=true' {input.assembly} || true)
-        cp {input.assembly} {output.checked}
+        {CONTAMINATED_FUNCTION}
+        bad=$(contaminated_contigs {input.assembly} 2> {log} | paste -sd, -)
+        awk -v bad="$bad" '
+            BEGIN {{ n = split(bad, names, ","); for (i = 1; i <= n; i++) drop[names[i]] = 1 }}
+            /^>/ {{ keep = !(substr($1, 2) in drop) }}
+            keep' {input.assembly} > {output.checked}
+        contigs=$(grep -c '^>' {output.checked} || true)
+        circular=$(grep -c 'circular=true' {output.checked} || true)
+        if [[ -n "$bad" ]]; then
+            echo -e "$(date +%Y-%m-%d)\tcontaminants_removed\tcow DNA or PhiX, contigs: $bad" >> {params.flag_log}
+        fi
         if [[ "{params.assembler}" != "Autocycler" ]]; then
             echo -e "$(date +%Y-%m-%d)\t$(echo {params.assembler} | tr 'A-Z' 'a-z')_result\t$contigs contigs, $circular circular" >> {params.flag_log}
         fi
-        echo "{wildcards.sample}: {params.assembler} assembly ($contigs contigs, $circular circular) copied from {input.assembly}" > {log}
+        echo "{wildcards.sample}: {params.assembler} assembly ($contigs contigs, $circular circular) copied from {input.assembly}; contaminant contigs left out: ${{bad:-none}}" >> {log}
         """
  
 # ── Plasmid recovery (Plassembler) ────────────────────────────────────────────
-# Plassembler assembles plasmids from the long and short reads together. It runs independently of,
-# and in parallel with, Autocycler, so plasmids the long-read assemblers miss (often small ones) can
-# be recovered. It gets the raw long reads rather than the Filtlong reads, because Filtlong's 1 kbp
-# minimum length can remove most of the reads from a small plasmid (Plassembler filters the reads
-# itself with chopper), and the fastp short reads.
-# Plassembler treats contigs longer than its chromosome cutoff (-c) as chromosomes. The cutoff is
-# chromosome_fraction (default 0.5) of the genome size estimate from `autocycler helper genome_size`,
-# the same estimate Autocycler makes, so megaplasmids are not mistaken for chromosomes. If the genome
-# size can't be estimated, Plassembler's default of 1 Mbp is used. Flye and chopper settings follow
-# the sample's long_read_type.
+# Plassembler assembles plasmids from the long and short reads together, so plasmids the long-read
+# assemblers miss (often small ones) can be recovered. It gets the raw long reads rather than the
+# Filtlong reads, because Filtlong's 1 kbp minimum length can remove most of the reads from a small
+# plasmid (Plassembler filters the reads itself with chopper), and the fastp short reads.
+# Plassembler normally starts with its own Flye assembly and stops if Flye fails or has no
+# chromosome-sized contig, which loses every plasmid of that sample. So it is given the sample's checked
+# assembly (Autocycler's consensus or Unicycler's assembly) instead of running Flye. With a chromosome
+# cutoff of 0 (-c 0), reads that match any contig of that assembly are set aside, and Unicycler assembles
+# only the reads that are missing from it. Leaving out plasmids that are already assembled also helps
+# Unicycler close similar small plasmids that share sequence.
 # The status file says what happened:
-#   plasmids       Plassembler assembled one or more plasmids
+#   plasmids       Plassembler assembled one or more contigs
 #   no_plasmids    Plassembler ran but found no plasmids
-#   no_chromosome  Plassembler's Flye assembly had no contig longer than the cutoff, so it stopped
-#   failed         Plassembler exited with another error (see logs/{sample}_Plassembler.log)
-# The plasmids file always exists (empty unless the status is plasmids). no_chromosome and failed are
-# recorded in the flag log, and the sample carries on without Plassembler's plasmids rather than
-# stopping. A missing plassembler_db folder is a setup error, so it fails the job instead.
-# Unicycler samples (low_depth and autocycler_failed) go through the same steps.
+#   failed         Plassembler exited with an error (see logs/{sample}_Plassembler.log)
+# The plasmids file always exists (empty unless the status is plasmids). failed is recorded in the flag
+# log and by check_missing_plasmids, and the sample carries on without Plassembler's plasmids.
+# A missing plassembler_db folder is a setup error, so it fails the job instead.
 rule plassembler_hybrid_plasmid_assembly:
     conda: "../../envs/environment.yaml"
     threads: config["plassembler"]["threads"]
@@ -661,7 +705,7 @@ rule plassembler_hybrid_plasmid_assembly:
         runtime=config["plassembler"]["runtime"]
     input:
         long_reads=lambda wildcards: os.path.join(READS_DIR, samples.loc[samples["sample"] == wildcards.sample, "long_filename"].values[0]),
-        long_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Filtlong/{sample}_long_clean.fastq.gz"),
+        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_checked.fasta"),
         r1_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R1_clean.fastq.gz"),
         r2_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R2_clean.fastq.gz")
     output:
@@ -669,29 +713,26 @@ rule plassembler_hybrid_plasmid_assembly:
         status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/{sample}_plassembler_status.txt")
     params:
         out_dir=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/plassembler_out"),
+        assembly_info=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/{sample}_assembly_info.txt"),
         flag_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_flag.log"),
         read_type=sample_value("long_read_type"),
-        db=config["plassembler_db"],
-        chromosome_fraction=config["plassembler"].get("chromosome_fraction", 0.5)
+        db=config["plassembler_db"]
     log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_Plassembler.log")
     shell:
         """
         set -e
- 
-        threads={threads}
+
         read_type="{params.read_type}"
         mkdir -p $(dirname {output.status}) $(dirname {params.flag_log})
- 
+
         echo "Plassembler run started $(date)" > {log}
         if [[ ! -d {params.db} ]]; then
             echo "Error: plassembler_db folder {params.db} not found (set plassembler_db in config.yaml)" | tee -a {log} 1>&2
             exit 1
         fi
- 
-        # Flye read model and chopper quality filter for the read type, matching the Flye settings
-        # Autocycler helper uses. PacBio CLR reads often carry no real base qualities, so chopper's
-        # quality filter (default Q9) is turned off for them. No read type: Plassembler's defaults
-        # (Flye --nano-hq), the same as Autocycler helper's default (ont_r10).
+
+        # Read type settings for mapping and for chopper's quality filter. PacBio CLR reads often carry no
+        # real base qualities, so the quality filter (default Q9) is turned off for them.
         case "$read_type" in
             ont_r9) read_args="--raw_flag" ;;
             ont_r10|"") read_args="" ;;
@@ -699,26 +740,27 @@ rule plassembler_hybrid_plasmid_assembly:
             pacbio_hifi) read_args="--pacbio_model pacbio-hifi" ;;
             *) echo "Error: read_type must be ont_r9, ont_r10, pacbio_clr or pacbio_hifi" 1>&2; exit 1 ;;
         esac
- 
-        # Chromosome cutoff from the genome size estimate (see the comment above this rule)
-        genome_size=$(autocycler helper genome_size --reads {input.long_clean} --threads "$threads" 2>> {log} || true)
-        if [[ "$genome_size" =~ ^[0-9]+$ ]]; then
-            chromosome_cutoff=$(awk -v g="$genome_size" -v f={params.chromosome_fraction} 'BEGIN {{ printf "%d", g * f }}')
-        else
-            genome_size="unknown"
-            chromosome_cutoff=1000000
-        fi
-        echo "Read type: ${{read_type:-none (Plassembler defaults)}}; genome size estimate: $genome_size bp; chromosome cutoff (-c): $chromosome_cutoff bp" >> {log}
- 
-        # Plassembler exits with an error when it finds no chromosome, so its exit code is kept and
-        # checked below instead of stopping the job
+
+        # Contig table in the format of Flye's assembly_info.txt, which Plassembler needs with the assembly
+        awk -v OFS='\t' '
+            function out() {{ if (name != "") print name, len, 1, "N", "N", 1, "*", "*" }}
+            BEGIN {{ print "#seq_name", "length", "cov.", "circ.", "repeat", "mult.", "alt_group", "graph_path" }}
+            /^>/ {{ out(); name = substr($1, 2); len = 0; next }}
+            {{ len += length($0) }}
+            END {{ out() }}' {input.assembly} > {params.assembly_info}
+
+        echo "Read type: ${{read_type:-none (Plassembler defaults)}}; starting from {input.assembly}" >> {log}
+
+        # An error is recorded below instead of stopping the job
         if plassembler run \
             -d {params.db} \
             -l {input.long_reads} \
             -1 {input.r1_clean} -2 {input.r2_clean} \
+            --flye_assembly {input.assembly} \
+            --flye_info {params.assembly_info} \
             -o {params.out_dir} \
-            -c "$chromosome_cutoff" \
-            -t "$threads" \
+            -c 0 \
+            -t {threads} \
             -p {wildcards.sample} \
             $read_args \
             --force >> {log} 2>&1; then
@@ -726,31 +768,26 @@ rule plassembler_hybrid_plasmid_assembly:
         else
             exit_code=$?
         fi
- 
+
         plasmids={params.out_dir}/{wildcards.sample}_plasmids.fasta
-        if [[ $exit_code -eq 0 && -s "$plasmids" ]]; then
+        : > {output.plasmids}
+        if [[ $exit_code -ne 0 ]]; then
+            status="failed"
+            echo -e "$(date +%Y-%m-%d)\tplassembler_failed\tPlassembler exited with code $exit_code, see {log}; the assembly carries on without Plassembler plasmids" >> {params.flag_log}
+        elif [[ -s "$plasmids" ]]; then
             status="plasmids"
             cp "$plasmids" {output.plasmids}
         else
-            : > {output.plasmids}
-            if [[ $exit_code -eq 0 ]]; then
-                status="no_plasmids"
-            elif grep -q "No chromosome was ide" {log}; then
-                status="no_chromosome"
-                echo -e "$(date +%Y-%m-%d)\tplassembler_no_chromosome\tPlassembler's Flye assembly had no contig longer than the $chromosome_cutoff bp chromosome cutoff (genome size estimate $genome_size bp), so it stopped; the assembly carries on without Plassembler plasmids" >> {params.flag_log}
-            else
-                status="failed"
-                echo -e "$(date +%Y-%m-%d)\tplassembler_failed\tPlassembler exited with code $exit_code, see {log}; the assembly carries on without Plassembler plasmids" >> {params.flag_log}
-            fi
+            status="no_plasmids"
         fi
         echo "Plassembler status: $status (exit code $exit_code)" >> {log}
         echo "$status" > {output.status}
         """
- 
+
 # Plassembler's contigs are compared with the checked assembly (the one the sample's route picked)
 # before polishing. Each contig is aligned to the whole assembly, chromosome included, with
-# minimap2 -x asm5 -c, and its coverage is the fraction of its length covered by those alignments
-# (overlapping alignments are merged, so a circular contig that starts at a different position
+# minimap2 -x asm5 -c, and its coverage is the fraction of its length covered by the single assembly
+# contig that covers it best (overlapping alignments are merged, so a circular contig that starts at a different position
 # still counts as fully covered). Each contig gets one decision:
 #   skipped                     coverage >= min_coverage (default 0.9): it is already in the assembly,
 #                               whose copy is kept (it is polished with the short reads next)
@@ -782,7 +819,7 @@ rule merge_plassembler_plasmids:
     params:
         flag_log=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_assembly_flag.log"),
         min_coverage=config["plassembler_merge"].get("min_coverage", 0.9),
-        require_long_read_support=int(bool(config["plassembler_merge"].get("require_long_read_support", True)))
+        require_long_read_support=int(bool(config["plassembler_merge"].get("require_long_read_support", False)))
     log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_plassembler_merge.log")
     shell:
         """
@@ -799,33 +836,31 @@ rule merge_plassembler_plasmids:
             exit 0
         fi
  
-        # Align Plassembler's contigs to the whole assembly (primary alignments only)
-        minimap2 -x asm5 -c --secondary=no -t {threads} {input.assembly} {input.plasmids} > {output.paf} 2>> {log}
- 
-        # Per Plassembler contig: covered bases (aligned intervals merged after sorting by start),
-        # matching bases, alignment length, and the assembly contig with the most matching bases
+        # Align Plassembler's contigs to the whole assembly
+        minimap2 -x asm5 -c -N 50 -t {threads} {input.assembly} {input.plasmids} > {output.paf} 2>> {log}
+
+        # How much of each Plassembler contig is covered by each assembly contig (overlapping alignments
+        # merged). The best match is sorted last, so it is the one used below.
         coverage=$(mktemp)
         added=$(mktemp)
-        sort -t$'\t' -k1,1 -k3,3n {output.paf} | awk -F'\t' -v OFS='\t' '
-            function flush(   t, top) {{
-                if (q == "") return
-                covered += e - s
-                best = "."; top = 0
-                for (t in tm) if (tm[t] > top) {{ top = tm[t]; best = t }}
-                print q, covered, m, b, best
-                split("", tm)
-            }}
+        sort -t$'\t' -k1,1 -k6,6 -k3,3n {output.paf} | awk -F'\t' -v OFS='\t' '
+            function flush() {{ if (q != "") print q, covered + e - s, m, b, t }}
             {{
-                if ($1 != q) {{ flush(); q = $1; s = $3; e = $4; covered = 0; m = 0; b = 0 }}
+                if ($1 != q || $6 != t) {{ flush(); q = $1; t = $6; s = $3; e = $4; covered = 0; m = 0; b = 0 }}
                 else if ($3 > e) {{ covered += e - s; s = $3; e = $4 }}
                 else if ($4 > e) {{ e = $4 }}
-                m += $10; b += $11; tm[$6] += $10
+                m += $10; b += $11
             }}
-            END {{ flush() }}' > "$coverage"
+            END {{ flush() }}' | sort -t$'\t' -k1,1 -k2,2n > "$coverage"
  
+        # Contigs that are at least half cow satellite DNA or PhiX (contaminants.fasta)
+        {CONTAMINATED_FUNCTION}
+        contaminated=$(mktemp)
+        contaminated_contigs {input.plasmids} 2>> {log} > "$contaminated"
+
         # Decide what to do with each contig; added ones go to $added with a new header
         awk -v OFS='\t' -v min_cov={params.min_coverage} -v need_long={params.require_long_read_support} \
-            -v cov_file="$coverage" -v added="$added" -v table={output.decisions} '
+            -v cov_file="$coverage" -v bad_file="$contaminated" -v added="$added" -v table={output.decisions} '
             function field(name) {{
                 if (match(header, name "=[0-9.]+")) return substr(header, RSTART + length(name) + 1, RLENGTH - length(name) - 1)
                 return "NA"
@@ -840,7 +875,10 @@ rule merge_plassembler_plasmids:
                 long_cn = field("plasmid_copy_number_long")
                 name = "plassembler_" id
                 if (c >= min_cov) decision = "skipped"
+                else if (id in bad) decision = "contaminant_not_added"
                 else if (circ != "true") decision = "linear_not_added"
+                # Illumina PhiX control: contains the first 32 bases of NC_001422.1, on either strand
+                else if (index(seq seq, "GAGTTTTATCGCTTCCATGACGCAGAAGTTAA") || index(seq seq, "TTAACTTCTGCGTCATGGAAGCGATAAAACTC")) decision = "phix_not_added"
                 else if (need_long && long_cn != "NA" && long_cn + 0 == 0) decision = "short_reads_only_not_added"
                 else {{
                     decision = "added"
@@ -852,6 +890,7 @@ rule merge_plassembler_plasmids:
                 print name, len, circ, short_cn, long_cn, sprintf("%.4f", c), ident, (id in hit ? hit[id] : "."), decision >> table
             }}
             BEGIN {{
+                while ((getline line < bad_file) > 0) bad[line] = 1
                 while ((getline line < cov_file) > 0) {{
                     split(line, f, "\\t"); cov[f[1]] = f[2]; mat[f[1]] = f[3]; blk[f[1]] = f[4]; hit[f[1]] = f[5]
                 }}
@@ -861,7 +900,7 @@ rule merge_plassembler_plasmids:
             END {{ decide() }}' {input.plasmids}
  
         cat {input.assembly} "$added" > {output.merged}
-        rm -f "$coverage" "$added"
+        rm -f "$coverage" "$added" "$contaminated"
  
         # Summary in the log, and the notable decisions in the flag log
         summarise_decision() {{ awk -F'\t' -v d="$1" '$9 == d {{ printf "%s%s (%s bp, %.0f%% covered)", (n++ ? ", " : ""), $1, $2, 100 * $6 }}' {output.decisions}; }}
@@ -952,6 +991,11 @@ rule pypolca_short_read_polishing:
         """
  
 # ── Rotate Genomes to dnaA ────────────────────────────────────────────────────
+# Only circular contigs are rotated. Given a FASTA, Dnaapler rotates every contig with a dnaA, repA or
+# terL hit, and rotating a linear contig joins its two real ends into a false junction. So every contig
+# not marked circular=true, in the polished assembly or in assembly/{sample}_merged.fasta (matched by
+# name, as in the completeness check), is listed in assembly/{sample}_linear_contigs.txt and passed to
+# --ignore, which writes it out unchanged.
 rule dnaapler_reorient:
     conda: "../../envs/environment.yaml"
     threads: config["dnaapler"]["threads"]
@@ -959,18 +1003,30 @@ rule dnaapler_reorient:
         mem_gb=config["dnaapler"]["mem_gb"],
         runtime=config["dnaapler"]["runtime"]
     input:
-        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Pypolca/{sample}_pypolca.fasta")
+        assembly=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/Pypolca/{sample}_pypolca.fasta"),
+        merged=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_merged.fasta")
     output:
         reoriented=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/final/{sample}_final.fasta")
     params:
-        out_dir=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Dnaapler")
+        out_dir=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Dnaapler"),
+        linear_contigs=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/{sample}_linear_contigs.txt")
     log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_Dnaapler.log")
     shell:
         """
+        awk -v merged={input.merged} '
+            !/^>/ {{ next }}
+            {{ split(substr($0, 2), h, " "); is_circular = (tolower($0) ~ /circular=true/) }}
+            FILENAME == merged {{ if (is_circular) circular_name[h[1]] = 1; next }}
+            !is_circular && !(h[1] in circular_name) {{ print h[1] }}' \
+            {input.merged} {input.assembly} > {params.linear_contigs}
+        linear=$(paste -sd, {params.linear_contigs})
+        echo "Linear contigs left unrotated: ${{linear:-none}}" >> {log}
+
         dnaapler all \
             -i {input.assembly} \
             -o {params.out_dir} \
             -p {wildcards.sample} \
+            --ignore {params.linear_contigs} \
             -t {threads} --force 2>> {log}
         cp {params.out_dir}/{wildcards.sample}_reoriented.fasta {output.reoriented}
         """
@@ -1085,6 +1141,99 @@ rule check_genome_completeness:
         echo "{wildcards.sample}: $verdict" >> {log}
         """
  
+# ── Missing plasmid check ─────────────────────────────────────────────────────
+# Looks for DNA that is in the short reads but not in the final genome, whichever step lost it. Read
+# pairs with a mate that doesn't map to the final genome are assembled on their own with Unicycler, and
+# each contig's depth is compared with the largest contig's (copy number). Written to
+# stats/{sample}_plasmid_check.tsv, with the leftover contigs in stats/{sample}_leftover_contigs.fasta:
+#   ok      nothing that looks like a missing plasmid
+#   check   Plassembler did not finish, or the leftover contigs have a circle of at least 1 kb (copy number 0.5
+#           or more), or at least 1 kb in linear pieces of 300 bp or more at copy number 3 or more (a
+#           plasmid that could not be closed), or the final genome has contigs that are contamination
+# Contigs that are cow satellite DNA or PhiX (contaminants.fasta) don't count as missing plasmids.
+# Nothing is added to the genome here. "check" samples are listed in flagged_assemblies.tsv, whatever
+# their completeness verdict.
+rule check_missing_plasmids:
+    conda: "../../envs/environment.yaml"
+    threads: config["polypolish"]["threads"]
+    resources:
+        mem_gb=config["polypolish"]["mem_gb"],
+        runtime=config["polypolish"]["runtime"]
+    input:
+        final=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/final/{sample}_final.fasta"),
+        plassembler_status=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/assembly/Plassembler/{sample}_plassembler_status.txt"),
+        r1_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R1_clean.fastq.gz"),
+        r2_clean=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/qc/fastp/{sample}_R2_clean.fastq.gz")
+    output:
+        report=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_plasmid_check.tsv"),
+        leftover=os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/stats/{sample}_leftover_contigs.fasta")
+    params:
+        contaminants=CONTAMINANTS
+    log: os.path.join(RESULTS_DIR, "{library_ID}/hybrid_assembly/{sample}/logs/{sample}_plasmid_check.log")
+    shell:
+        """
+        set -e
+
+        echo "Missing plasmid check started $(date)" > {log}
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+        status=$(cat {input.plassembler_status})
+
+        # Depth of the largest contig, and the read pairs with an unmapped mate
+        minimap2 -ax sr -t {threads} {input.final} {input.r1_clean} {input.r2_clean} 2>> {log} | samtools view -u -F 0x900 -o "$tmp"/all.bam -
+        chromosome_depth=$(samtools view -h "$tmp"/all.bam | awk -F'\t' '
+            /^@SQ/ {{ split($2, a, ":"); split($3, b, ":"); if (b[2] + 0 > len) {{ len = b[2] + 0; name = substr($2, 4) }} next }}
+            /^@/ {{ next }}
+            $3 == name {{ bases += length($10) }}
+            END {{ printf "%.2f", (len ? bases / len : 0) }}')
+        samtools view -h -e 'flag.unmap || flag.munmap' "$tmp"/all.bam | samtools fastq -1 "$tmp"/left_1.fastq -2 "$tmp"/left_2.fastq -s /dev/null -0 /dev/null -n - 2>> {log}
+        pairs=$(( $(wc -l < "$tmp"/left_1.fastq) / 4 ))
+        echo "Largest contig depth ${{chromosome_depth}}x; $pairs leftover read pairs" >> {log}
+
+        # Assemble them. Unicycler stops with an error if there is nothing to assemble, which is fine here
+        : > {output.leftover}
+        : > "$tmp"/depth.tsv
+        if (( pairs >= 100 )); then
+            unicycler -1 "$tmp"/left_1.fastq -2 "$tmp"/left_2.fastq -o "$tmp"/unicycler --threads {threads} --keep 0 >> {log} 2>&1 || echo "Unicycler assembled nothing from the leftover reads" >> {log}
+            if [[ -s "$tmp"/unicycler/assembly.fasta ]]; then
+                cp "$tmp"/unicycler/assembly.fasta {output.leftover}
+                minimap2 -ax sr -t {threads} {output.leftover} "$tmp"/left_1.fastq "$tmp"/left_2.fastq 2>> {log} | samtools view -F 0x904 - | awk -F'\t' -v OFS='\t' '{{ b[$3] += length($10) }} END {{ for (c in b) print c, b[c] }}' > "$tmp"/depth.tsv
+            fi
+        fi
+
+        # Contigs that are at least half contaminant, in the leftovers and in the final genome
+        {CONTAMINATED_FUNCTION}
+        : > "$tmp"/bad.txt
+        if [[ -s {output.leftover} ]]; then contaminated_contigs {output.leftover} 2>> {log} > "$tmp"/bad.txt; fi
+        final_contaminants=$(contaminated_contigs {input.final} 2>> {log} | paste -sd, -)
+
+        awk -v OFS='\t' -v sample={wildcards.sample} -v status="$status" -v pairs="$pairs" -v chrom="$chromosome_depth" \
+            -v final_bad="$final_contaminants" -v bad_file="$tmp"/bad.txt -v depth_file="$tmp"/depth.tsv '
+            function add(list, item) {{ return list (list == "" ? "" : "; ") item }}
+            BEGIN {{
+                while ((getline line < bad_file) > 0) bad[line] = 1
+                while ((getline line < depth_file) > 0) {{ split(line, f, "\\t"); bases[f[1]] = f[2] }}
+            }}
+            /^>/ {{ id = substr($1, 2); ids[++n] = id; circ[id] = ($0 ~ /circular=true/); next }}
+            {{ len[id] += length($0) }}
+            END {{
+                for (i = 1; i <= n; i++) {{
+                    id = ids[i]
+                    if (id in bad) {{ contaminant_bp += len[id]; continue }}
+                    cn = (chrom > 0) ? bases[id] / len[id] / chrom : 0
+                    if (circ[id] && len[id] >= 1000 && cn >= 0.5) circles = circles (circles == "" ? "" : ", ") sprintf("%d bp at %.1fx", len[id], cn)
+                    else if (!circ[id] && len[id] >= 300 && cn >= 3) {{ pieces_bp += len[id]; pieces++ }}
+                }}
+                if (status != "plasmids" && status != "no_plasmids") reasons = add(reasons, "Plassembler did not finish (" status ")")
+                if (circles != "") reasons = add(reasons, "circular DNA missing from the genome: " circles)
+                if (pieces_bp >= 1000) reasons = add(reasons, sprintf("possible plasmid in pieces missing from the genome: %d bp in %d linear contigs", pieces_bp, pieces))
+                if (final_bad != "") reasons = add(reasons, "contamination (cow DNA or PhiX) in the final genome: contig " final_bad)
+                print "sample", "plasmid_check", "plassembler_status", "leftover_read_pairs", "largest_contig_depth", "leftover_contigs", "leftover_contaminant_bp", "plasmid_check_reasons"
+                print sample, (reasons == "" ? "ok" : "check"), status, pairs, chrom, n + 0, contaminant_bp + 0, (reasons == "" ? "." : reasons)
+            }}' {output.leftover} > {output.report}
+        cat {output.report} >> {log}
+        """
+
 # ── Stats ─────────────────────────────────────────────────────────────────────
 # Autocycler samples: one row from `autocycler table`, as before.
 # Unicycler samples: the same columns, with read stats from the Filtlong reads,
@@ -1259,6 +1408,7 @@ rule collect_genome:
 ROUTE_INFO_COLUMNS = {"route": "assembly_route", "reason": "assembly_route_reason"}
 COMPLETENESS_INFO_COLUMNS = {"verdict": "completeness", "genome_size_estimate": "genome_size_estimate",
                              "pct_of_genome_size": "pct_of_genome_size",
+                            "linear_contigs": "linear_contigs",
                              "largest_contig_pct_of_genome_size": "largest_contig_pct_of_genome_size",
                              "reasons": "completeness_reasons"}
  
@@ -1284,6 +1434,9 @@ def write_assembly_info():
         sample_dir = os.path.join(RESULTS_DIR, f"{library_ID}/hybrid_assembly/{sample}")
         route = read_report(os.path.join(sample_dir, f"stats/{sample}_assembly_route.tsv"))
         completeness = read_report(os.path.join(sample_dir, f"stats/{sample}_completeness.tsv"))
+        plasmid_check = read_report(os.path.join(sample_dir, f"stats/{sample}_plasmid_check.tsv"))
+        plasmid_info = {column: "not checked" if plasmid_check is None else plasmid_check[column]
+                        for column in ("plasmid_check", "plasmid_check_reasons")}
         stats_file = os.path.join(sample_dir, "stats/autocycler_assembly_metrics.tsv")
         if route is None or completeness is None or route["route"] not in ROUTE_ASSEMBLER:
             continue
@@ -1291,9 +1444,9 @@ def write_assembly_info():
         verdict = completeness["verdict"]
         copy_path = genome_copy(DRAFT_DIR if verdict == "draft" else COMPLETED_DIR, library_ID, sample, completeness["assembler"])
         copied = verdict in info and os.path.exists(copy_path)
-        if verdict != "complete":
+        if verdict != "complete" or plasmid_info["plasmid_check"] == "check":
             final = os.path.join(sample_dir, f"assembly/final/{sample}_final.fasta")
-            flagged.append({"library_ID": library_ID, **completeness.to_dict(),
+            flagged.append({"library_ID": library_ID, **completeness.to_dict(), **plasmid_info,
                             "assembly_route_reason": route["reason"],
                             "polished_assembly": final if os.path.exists(final) else "NA",
                             "copied_to": copy_path if copied else "not copied"})
@@ -1303,6 +1456,8 @@ def write_assembly_info():
                 table[info_column] = route[report_column]
             for report_column, info_column in COMPLETENESS_INFO_COLUMNS.items():
                 table[info_column] = completeness[report_column]
+            for column, value in plasmid_info.items():
+                table[column] = value
             info[verdict].append(table)
     tables = [(pd.concat(info["complete"], ignore_index=True).fillna("NA") if info["complete"] else None, COMPLETED_DIR, "assembly_info.tsv"),
               (pd.concat(info["draft"], ignore_index=True).fillna("NA") if info["draft"] else None, DRAFT_DIR, "assembly_info.tsv"),
